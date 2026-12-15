@@ -51,6 +51,7 @@ def mock_config():
     cfg.dht_bootstrap_peers = []
     cfg.peer_advertisement_interval = 0
     cfg.MINER_PUBKEY = ""
+    cfg.isolated = False
     return cfg
 
 
@@ -517,6 +518,7 @@ def _make_connector(*, connections: int = 5, min_connections: int = 3):
 
     swarm = SimpleNamespace(
         get_total_connections=lambda: connections,
+        get_connected_peer_count=lambda: connections,
         connection_config=SimpleNamespace(min_connections=min_connections),
     )
     return AutoConnector(swarm)

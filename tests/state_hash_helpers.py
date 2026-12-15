@@ -61,9 +61,16 @@ def next_snapshot(block, parent: TauStateSnapshot, proposal=None) -> TauStateSna
     engine = TauConsensusEngine()
     view = engine.derive_active_consensus(parent, block.header.block_number)
     block_bytes, _reason = count_valid_block(block)
-    result = engine.apply_block(
-        view, block, parent, replay_mode=True, block_bytes=block_bytes,
-        session=proposal.session if proposal else None, proposal=proposal)
+    saved = (chain_state._application_rules_state, chain_state._consensus_rules_state)
+    # A landed rule writes the live rules state: start from the parent's.
+    chain_state._application_rules_state = (parent.tau_bytes or b"").decode("utf-8")
+    chain_state._consensus_rules_state = parent.metadata.get("consensus_rules_state", "")
+    try:
+        result = engine.apply_block(
+            view, block, parent, replay_mode=True, block_bytes=block_bytes,
+            session=proposal.session if proposal else None, proposal=proposal)
+    finally:
+        chain_state._application_rules_state, chain_state._consensus_rules_state = saved
     return result.next_snapshot
 
 

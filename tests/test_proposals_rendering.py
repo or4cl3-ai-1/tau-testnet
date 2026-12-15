@@ -2,6 +2,7 @@ import pytest
 import json
 import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from consensus.governance import ConsensusRuleUpdate, ConsensusLifecycleManager
 
@@ -28,10 +29,21 @@ class MockChainState:
         def __enter__(self): pass
         def __exit__(self, exc_type, exc_val, exc_tb): pass
 
+    def committed_view(self):
+        return SimpleNamespace(
+            lifecycle=self._lifecycle_manager,
+            active_consensus_id=self._active_consensus_id,
+            consensus_rules=self._consensus_rules_state,
+            application_rules=self._application_rules_state,
+        )
+
 class MockDB:
-    def get_canonical_head_block(self):
+    def current_tip(self):
+        return "abc"
+
+    def get_block_by_hash(self, block_hash):
         return {
-            "block_hash": "abc",
+            "block_hash": block_hash,
             "header": {"block_number": 100}
         }
 
@@ -364,8 +376,9 @@ def test_precheck_does_not_unschedule_anything():
 
 
 def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch):
-    """The approval_slots_active precheck reads the tip rules through chain_state,
-    which takes _rules_lock. The real locks are not reentrant."""
+    """The approval_slots_active precheck reads the committed rules through
+    chain_state, which takes _sequence_lock and _rules_lock. The real locks are
+    not reentrant."""
     import chain_state as real_chain_state
 
     container = MockContainer()
@@ -374,6 +387,10 @@ def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch
         lock = threading.Lock()
         monkeypatch.setattr(real_chain_state, name, lock)
         setattr(container.chain_state, name, lock)
+    # The verdict then shows that the precheck reached the committed read.
+    monkeypatch.setattr(real_chain_state, "_committed_state", None)
+    monkeypatch.setattr(real_chain_state, "_consensus_rules_state",
+                        "always ( o6[t] = i18[t] ).")
     mgr = container.chain_state._lifecycle_manager
     _schedule(mgr, ConsensusRuleUpdate(["always (o6[t] = 1)."], 500,
                                        host_contract_patch={"approval_slots_active": True}))
@@ -388,4 +405,63 @@ def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch
 
     assert not worker.is_alive(), "getgovernance blocked on a state lock it holds"
     entry = json.loads(result["raw"])["data"]["scheduled_updates"][0]
-    assert entry["precheck"] in ("ok", "fail")
+    assert entry["precheck"] == "fail"
+    assert "consensus_rules already references approval slot(s) i18" in entry["precheck_error"]
+
+
+def test_db_reads_run_with_no_state_lock_and_keep_one_head():
+    """A block commit during the head read must not wait for the command. The
+    answer keeps the head of the locked read, and it still names the update
+    that the block takes out of the mempool."""
+    container = MockContainer()
+    chain = container.chain_state
+    locks = []
+    for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+        locks.append(threading.Lock())
+        setattr(chain, name, locks[-1])
+    queued = ConsensusRuleUpdate(["in the mempool"], 900)
+    writer = {}
+
+    def commit_next_head():
+        held = []
+        for lock in locks:
+            if not lock.acquire(timeout=2):
+                break
+            held.append(lock)
+        writer["ran"] = len(held) == len(locks)
+        if writer["ran"]:
+            chain._lifecycle_manager.submit_update(queued)
+            container.db.tip = "next"
+        for lock in reversed(held):
+            lock.release()
+        # A block evicts its rows after the release of the state locks.
+        container.db.rows.clear()
+
+    class CommittingDB:
+        tip = "abc"
+        numbers = {"abc": 100, "next": 101}
+        rows = [json.dumps({
+            "tx_type": "consensus_rule_update",
+            "rule_revisions": queued.rule_revisions,
+            "activate_at_height": queued.activate_at_height,
+        })]
+
+        def current_tip(self):
+            return self.tip
+
+        def get_block_by_hash(self, block_hash):
+            if "ran" not in writer:
+                thread = threading.Thread(target=commit_next_head)
+                thread.start()
+                thread.join()
+            return {"block_hash": block_hash, "header": {"block_number": self.numbers[block_hash]}}
+
+        def get_mempool_txs(self):
+            return list(self.rows)
+
+    container.db = CommittingDB()
+    resp = json.loads(getgov_execute("getgovernance", container))["data"]
+
+    assert writer["ran"], "a block commit waited for the head read of getgovernance"
+    assert (resp["head_hash"], resp["head_number"]) == ("abc", 100)
+    assert resp["lifecycle"][queued.update_id_hex] == "mempool"
