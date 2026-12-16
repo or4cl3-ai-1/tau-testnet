@@ -1205,6 +1205,13 @@ def _process_new_block_locked(block: Block) -> bool:
                 _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
+            # Bounty 02: anchor rule-tx outcomes at apply time (node-local
+            # index; best effort, never blocks the commit).
+            try:
+                import active_rules as _active_rules
+                _active_rules.record_block(block, apply_result)
+            except Exception:
+                logger.exception("active_rules anchor capture failed")
 
             # Governance activation just changed the active consensus rule: rebuild
             # the live interpreter to that single revision (matching a restart)
