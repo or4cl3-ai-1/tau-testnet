@@ -306,14 +306,15 @@ def test_restore_rebuild_without_anchor_tables(node_db):
     active_rules.reset_cache()
 
     rec = active_rules.get_active_rules()
-    # Presence re-derived, attribution gone. With no anchor index at
-    # all this is indistinguishable from a pre-hook chain, so blocks
-    # label pre_anchor/legacy (round-2 issue 1) -- counted, not
-    # missing, outcomes unknown, never fabricated.
-    assert rec["status"] == "complete"
-    assert rec["missing_anchor_blocks"] == []
+    # Presence re-derived, attribution gone. The watermark row
+    # survives the table drop and is read independently (round-3
+    # issue 2): activation was at block 0, so these blocks are
+    # anchor_incomplete with attribution none -- NOT fully legacy.
+    assert rec["status"] == "anchor_incomplete"
+    assert rec["attribution"] == "none"
+    assert len(rec["missing_anchor_blocks"]) == 3
     assert rec["anchor_coverage"] == {
-        "anchor_since_block": None, "pre_anchor_blocks": 3}
+        "anchor_since_block": 0, "pre_anchor_blocks": 0}
     assert len(rec["units"]) == 3
     assert all(u["effect"] == "present_effect_unknown"
                for u in rec["units"])
@@ -666,3 +667,117 @@ def test_anchor_write_failure_block_still_commits(node_state, monkeypatch):
     rec = active_rules.get_active_rules()
     assert rec["status"] == "anchor_incomplete", rec
     assert result["block_hash"] in rec["missing_anchor_blocks"]
+
+
+def test_anchor_write_invalidates_cached_incomplete_read(node_db):
+    """Round-3 issue 1: read between head moving and anchor hook
+    writing caches anchor_incomplete; the anchor write must
+    invalidate so the next read self-heals without manual reset."""
+    hashes = _seed_chain(node_db, n_blocks=2)
+    conn = sqlite3.connect(node_db)
+    tx = _tx("acctC", 5, "always o7[t] = i1[t].")
+    with conn:
+        h2, ids2 = _insert_block(conn, 2, hashes[-1][0], [tx])
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value)"
+            " VALUES ('canonical_head_hash', ?)", (h2,))
+    conn.close()
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()  # head moved, hook not yet run
+    assert rec["status"] == "anchor_incomplete"
+    assert h2 in rec["missing_anchor_blocks"]
+    _anchor_accepted(h2, 2, hashes[-1][0], tx, ids2[0])  # hook lands
+    rec = active_rules.get_active_rules()  # no manual reset
+    assert rec["status"] == "complete", rec
+    assert ids2[0] in {r["tx_hash"] for r in rec["anchor_records"]}
+
+
+def test_miner_merge_invalidates_cached_read(node_db):
+    """Round-3 issue 1, merge pass: cached read must not hide a
+    miner-rejected record merged after it."""
+    hashes = _seed_chain(node_db, n_blocks=2)
+    rec = active_rules.get_active_rules()
+    assert len(rec["anchor_records"]) == 2
+    h, prev, txs, ids = hashes[-1]
+    active_rules.record_outcomes(h, 1, prev, [{
+        "tx_hash": "e" * 64, "account": "acct0", "sequence": 1,
+        "unit_id": active_rules.unit_id(txs[0]["operations"]["0"]),
+        "outcome": "rejected", "reason": "duplicate_sequence",
+    }])
+    rec = active_rules.get_active_rules()  # no manual reset
+    assert "e" * 64 in {r["tx_hash"] for r in rec["anchor_records"]}
+
+
+def test_anchor_table_drop_with_meta_present_is_incomplete(node_db):
+    """Round-3 issue 2: meta row read independently; dropping anchor
+    tables after activation must not read as fully legacy complete."""
+    _seed_chain(node_db, n_blocks=3)  # watermark = 0
+    conn = sqlite3.connect(node_db)
+    with conn:
+        conn.execute("DROP TABLE rule_anchor_v2")
+        conn.execute("DROP TABLE rule_anchor_blocks_v2")
+    conn.close()
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_incomplete", rec
+    assert rec["anchor_coverage"]["anchor_since_block"] == 0
+    assert rec["anchor_coverage"]["pre_anchor_blocks"] == 0
+    assert len(rec["missing_anchor_blocks"]) == 3
+    assert rec["attribution"] == "none"
+
+
+def test_meta_lost_while_anchors_exist_refused(node_db):
+    """Round-3 issue 2: no MIN(block_number) inference; watermark
+    lost while anchors exist is a labelled refusal."""
+    _seed_chain(node_db, n_blocks=3)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        conn.execute("DELETE FROM rule_anchor_meta_v2")
+    conn.close()
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_mismatch", rec
+    assert "watermark" in rec["detail"]
+
+
+def test_failed_first_watermark_write_block_not_legacy(node_db, monkeypatch):
+    """Round-3 issue 2: first capture attempt fails entirely
+    (watermark + anchor), next block anchors; the failed block is
+    anchor_incomplete, never legacy."""
+    hashes = _seed_prehook_chain(node_db, n_blocks=2)
+    h0, prev0, txs0, ids0 = hashes[0]
+    h1, prev1, txs1, ids1 = hashes[1]
+    monkeypatch.setattr(active_rules, "_ensure_watermark",
+                        lambda n: (_ for _ in ()).throw(OSError("disk")))
+    monkeypatch.setattr(active_rules, "_record_outcomes_locked",
+                        lambda *a, **k: None)
+    # record_outcomes must survive both failing (best effort)
+    active_rules.record_outcomes(h0, 0, prev0, [{
+        "tx_hash": ids0[0], "account": txs0[0]["sender_pubkey"],
+        "sequence": 0,
+        "unit_id": active_rules.unit_id(txs0[0]["operations"]["0"]),
+        "outcome": "accepted", "reason": None}])
+    monkeypatch.undo()
+    _anchor_accepted(h1, 1, prev1, txs1[0], ids1[0])
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_incomplete", rec
+    assert h0 in rec["missing_anchor_blocks"]
+    assert rec["anchor_coverage"]["anchor_since_block"] == 0
+    assert rec["anchor_coverage"]["pre_anchor_blocks"] == 0
+
+
+def test_attribution_field_none_partial_full(node_db):
+    """Round-3 issue 3: client can tell attribution absent/partial/
+    full without inspecting coverage internals."""
+    hashes = _seed_prehook_chain(node_db, n_blocks=2)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    assert rec["attribution"] == "none"
+    h1, prev1, txs1, ids1 = hashes[1]
+    _anchor_accepted(h1, 1, prev1, txs1[0], ids1[0])
+    rec = active_rules.get_active_rules()
+    assert rec["attribution"] == "partial"
+    h0, prev0, txs0, ids0 = hashes[0]
+    _anchor_accepted(h0, 0, prev0, txs0[0], ids0[0])
+    rec = active_rules.get_active_rules()
+    assert rec["attribution"] == "full"
