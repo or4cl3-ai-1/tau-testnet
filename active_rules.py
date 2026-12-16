@@ -25,10 +25,13 @@ apply-time anchored record only for what it cannot.
   derivation cannot recover: exact attribution inside a
   duplicate-sequence group, and rejection outcomes/reasons for txs
   that never entered a block.
-- Effect is three-valued: proven_effective (only with a witness;
-  this node produces none, so it is never claimed here),
-  present_entailed (identical unit text present in the derived
-  record with at least one accepted occurrence; a unit whose only
+- Effect is three-valued: proven_effective (only with a differential
+  execution witness; this node produces none, so it is never claimed
+  here), present_accepted (identical unit text present in the derived
+  record with at least one accepted occurrence and no displacement
+  candidate detected -- acceptance and presence only: logical
+  entailment and continued evaluator effect are NOT proven, and the
+  label deliberately does not claim them; a unit whose only
   occurrences were rejected drops to present_effect_unknown with an
   outcome_summary naming the rejected count),
   present_effect_unknown. There is no inactive value:
@@ -597,7 +600,10 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                     "status": "candidate_only_unproven",
                 })
         candidates.sort(key=lambda c: c["candidate_unit_id"])
-        entailed = summary["accepted"] > 0 and not candidates
+        # present_accepted: accepted occurrence present and no
+        # displacement candidate detected. Acceptance/presence only --
+        # not entailment, not proven evaluator effect.
+        accepted_no_candidate = summary["accepted"] > 0 and not candidates
         unit_list.append({
             "unit_id": uid,
             "rule_text": e["rule_text"],
@@ -605,7 +611,7 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             "occurrences": e["occurrences"],
             "first_block": e["first_block"],
             "outputs": e["outputs"],
-            "effect": ("present_entailed" if entailed
+            "effect": ("present_accepted" if accepted_no_candidate
                        else "present_effect_unknown"),
             "outcome_summary": summary,
             "displacement_candidates": candidates,
