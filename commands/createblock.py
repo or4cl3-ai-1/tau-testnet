@@ -988,6 +988,23 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         # `mempool_dropped` reads as "unknown" to gettxstatus.
         if rejected_hashes:
             _db.record_dropped_txs(rejected_hashes, "rejected", rejected_details)
+            # Bounty 02: anchor miner-side rejected rule txs against this
+            # canonical block (they never entered it, so the apply hook
+            # cannot see them). Node-local index; best effort, and only
+            # now that the block persisted -- the verdicts are relative
+            # to this parent state.
+            try:
+                import active_rules as _active_rules
+                _active_rules.record_miner_rejected(
+                    candidate_block.block_hash,
+                    candidate_block.header.block_number,
+                    candidate_block.header.previous_hash,
+                    execution_transactions,
+                    rejected_details,
+                    rejected_hashes,
+                )
+            except Exception:
+                logger.exception("active_rules miner-rejected capture failed")
         if final_reserved_ids:
              _db.remove_transactions(final_reserved_ids)
         # Parsed but claimed by no verdict: return them to pending instead of

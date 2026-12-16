@@ -146,6 +146,13 @@ def execute(raw_command: str, container):
                 data["reason"] = dropped["reject_code"]
             if dropped.get("reject_detail"):
                 data["detail"] = dropped["reject_detail"]
+            try:
+                import active_rules
+                outcome = active_rules.rule_outcome(tx_hash)
+                if outcome is not None:
+                    data["rule_outcome"] = outcome
+            except Exception:
+                logger.exception("rule_outcome lookup failed for %s", tx_hash)
             return api_response.success_response("gettxstatus", data)
 
         # 4. Never seen.
