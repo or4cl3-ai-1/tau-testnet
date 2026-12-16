@@ -88,7 +88,7 @@ def test_derive_presence_and_coverage(node_db):
     rec = active_rules.get_active_rules()
     assert rec["status"] == "complete"
     assert len(rec["units"]) == 12
-    assert all(u["effect"] == "present_entailed" for u in rec["units"])
+    assert all(u["effect"] == "present_accepted" for u in rec["units"])
     assert rec["coverage_root"] != active_rules.GENESIS_ROOT
     assert rec["anchor_root"] != active_rules.GENESIS_ROOT
     assert len(rec["anchor_records"]) == 12
@@ -243,12 +243,12 @@ def test_displacement_is_candidate_only_never_inactive(node_db):
         "shared_outputs": ["o26"],  # o27 is not displaced even as candidate
         "status": "candidate_only_unproven",
     }]
-    assert later["effect"] == "present_entailed"
+    assert later["effect"] == "present_accepted"
     assert later["displacement_candidates"] == []
     blob = json.dumps(rec)
     assert "inactive" not in blob and "replaced" not in blob
     assert {u["effect"] for u in rec["units"]} <= {
-        "proven_effective", "present_entailed", "present_effect_unknown"}
+        "proven_effective", "present_accepted", "present_effect_unknown"}
     assert "proven_effective" not in blob  # no witness, never claimed
 
 
@@ -463,9 +463,9 @@ def test_missing_anchor_row_is_labelled_partial_never_complete(node_db):
         [u["unit_id"] for u in rec["units"]])
 
 
-def test_rejected_only_unit_not_present_entailed(node_db):
+def test_rejected_only_unit_not_present_accepted(node_db):
     """Review issue 3: a unit whose only committed occurrence was
-    rejected must not read present_entailed."""
+    rejected must not read present_accepted."""
     rule = "always o5[t] = i1[t]."
     tx = _tx("acctZ", 0, rule)
     conn = sqlite3.connect(node_db)
@@ -584,7 +584,7 @@ def test_prehook_then_anchored_watermark(node_db):
     assert rec["anchor_coverage"]["anchor_since_block"] == 3
     assert rec["anchor_coverage"]["pre_anchor_blocks"] == 3
     by_text = {u["rule_text"]: u for u in rec["units"]}
-    assert by_text["always o9[t] = i1[t]."]["effect"] == "present_entailed"
+    assert by_text["always o9[t] = i1[t]."]["effect"] == "present_accepted"
 
 
 def test_incomplete_derivation_cached_single_flight(node_db):
