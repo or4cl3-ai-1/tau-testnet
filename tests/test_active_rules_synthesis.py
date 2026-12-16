@@ -862,6 +862,34 @@ def test_refusal_negative_cached_queued_readers_share_derive(node_db, monkeypatc
         t.join()
     assert all(r["status"] == "deadline_exceeded" for r in results)
     assert calls["n"] == 1  # negative cache: one derive, not eight
+    # Round-6: no TTL stall pattern. Even long past any TTL, the
+    # same head+generation serves the cached refusal without another
+    # full-deadline derive; only a head/generation change retries.
+    active_rules._refusal_cache["expires"] = 0.0
+    assert active_rules.get_active_rules()["status"] == "deadline_exceeded"
+    assert calls["n"] == 1
+    active_rules._invalidate_cache()  # anchor write: generation bump
+    assert active_rules.get_active_rules()["status"] == "deadline_exceeded"
+    assert calls["n"] == 2  # retried exactly once after the bump
+
+
+def test_mismatch_refusal_keeps_short_ttl(node_db, monkeypatch):
+    """Round-6 counterpart: mismatch refusals can clear on repair,
+    so they keep the short TTL and retry after expiry."""
+    _seed_chain(node_db, n_blocks=4)
+    calls = {"n": 0}
+
+    def mismatch_derive(deadline_ms):
+        calls["n"] += 1
+        return {"status": "anchor_mismatch"}
+
+    monkeypatch.setattr(active_rules, "_derive", mismatch_derive)
+    assert active_rules.get_active_rules()["status"] == "anchor_mismatch"
+    assert active_rules.get_active_rules()["status"] == "anchor_mismatch"
+    assert calls["n"] == 1
+    active_rules._refusal_cache["expires"] = 0.0  # TTL elapsed
+    assert active_rules.get_active_rules()["status"] == "anchor_mismatch"
+    assert calls["n"] == 2
 
 
 def test_is_canonical_agrees_with_db_multi_fork(node_db):
@@ -889,10 +917,17 @@ def test_is_canonical_agrees_with_db_multi_fork(node_db):
     conn.close()
     read = sqlite3.connect(f"file:{node_db}?mode=ro", uri=True)
     try:
+        # Round-6: also agree with the function _derive actually
+        # uses to load the canonical chain, not only
+        # get_canonical_confirmation.
+        derive_set = {b["block_hash"] for b in
+                      db.get_canonical_blocks_at_or_after_height(0)}
         for block_hash, number in blocks:
             expected, _ = db.get_canonical_confirmation(block_hash, number)
             assert active_rules._is_canonical(read, block_hash, number) == expected, (
                 block_hash, number)
+            assert active_rules._is_canonical(read, block_hash, number) == \
+                (block_hash in derive_set), (block_hash, number)
     finally:
         read.close()
 
