@@ -781,3 +781,62 @@ def test_attribution_field_none_partial_full(node_db):
     _anchor_accepted(h0, 0, prev0, txs0[0], ids0[0])
     rec = active_rules.get_active_rules()
     assert rec["attribution"] == "full"
+
+
+def test_anchor_hook_does_not_wait_on_slow_derive(node_db, monkeypatch):
+    """Round-4 issue 1: invalidation must not take the derive lock.
+
+    A slow RPC derive holds _lock for its whole pass; the anchor hook
+    runs in the block-commit path and must complete without waiting
+    on readers. The stale in-flight result must be neither cached
+    nor served after the generation bump: the reader re-derives.
+    """
+    import time as _time
+    _seed_chain(node_db, n_blocks=2)
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_then_fresh(deadline_ms):
+        calls.append(1)
+        if len(calls) == 1:
+            started.set()
+            release.wait(timeout=10)
+            return {"status": "anchor_incomplete", "units": [],
+                    "anchor_records": [], "missing_anchor_blocks": ["x"]}
+        return {"status": "complete", "units": [], "anchor_records": []}
+
+    monkeypatch.setattr(active_rules, "_derive", slow_then_fresh)
+    result = {}
+    reader = threading.Thread(
+        target=lambda: result.update(active_rules.get_active_rules()))
+    reader.start()
+    assert started.wait(timeout=5)
+    t0 = _time.monotonic()
+    active_rules._invalidate_cache()  # what the commit-path hook calls
+    hook_s = _time.monotonic() - t0
+    release.set()
+    reader.join(timeout=10)
+    assert hook_s < 0.5, f"hook waited {hook_s:.2f}s on reader"
+    # Stale anchor_incomplete neither served nor cached: re-derived.
+    assert result["status"] == "complete"
+    assert len(calls) == 2
+    assert active_rules.get_active_rules()["status"] == "complete"
+    assert len(calls) == 2  # second read served from cache
+
+
+def test_rule_outcome_does_not_load_whole_chain(node_db, monkeypatch):
+    """Round-4 issue 3: gettxstatus polling must not load the whole
+    canonical chain per call. Indexed row lookup + canonicality
+    check only; fork rows still ignored."""
+    hashes = _seed_chain(node_db, n_blocks=3)
+    tx_hash = hashes[1][3][0]
+
+    def boom(*a, **k):
+        raise AssertionError("whole-chain load in rule_outcome")
+
+    monkeypatch.setattr(db, "get_canonical_blocks_at_or_after_height", boom)
+    out = active_rules.rule_outcome(tx_hash)
+    assert out is not None and out["outcome"] == "accepted"
+    assert out["block_hash"] == hashes[1][0]
+    assert active_rules.rule_outcome("f" * 64) is None
