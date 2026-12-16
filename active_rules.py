@@ -63,7 +63,10 @@ apply-time anchored record only for what it cannot.
   anchor_incomplete derivations cache per head, and every anchor
   write invalidates the cache, so a read racing the hook self-heals
   on the next read. Refusals are negative-cached per head+generation
-  (short TTL) so queued readers share one failed derive.
+  so queued readers share one failed derive: deadline_exceeded until
+  the head or generation changes (the same chain will exceed again;
+  a TTL would re-stall readers every expiry), short TTL only for
+  mismatch refusals that can clear on their own.
 - Scope, plainly: this view answers present / accepted / attributed
   with named displacement candidates. Effect is unknown by design
   wherever a candidate exists -- present_accepted is rare when many
@@ -115,11 +118,15 @@ _cache: Dict[str, Any] = {"head": None, "record": None, "generation": -1}
 # re-derives against the new anchor state.
 _generation = 0
 _generation_lock = threading.Lock()
-# Negative cache for refusals (deadline_exceeded / mismatches), keyed
-# by head + generation with a short TTL. Without it, every queued
-# reader after a refusal re-derives serially under _lock -- N readers,
-# N full O(chain) derives. A new head or any anchor write (generation
-# bump) invalidates immediately; TTL bounds staleness otherwise.
+# Negative cache for refusals, keyed by head + generation. Without
+# it, every queued reader after a refusal re-derives serially under
+# _lock -- N readers, N full O(chain) derives. deadline_exceeded is
+# cached until head/generation changes: the same chain will exceed
+# again, and a TTL expiry would make the next reader stall for the
+# full deadline, repeatedly (roughly half of reads past the size
+# limit). Mismatch refusals, which can clear when data is repaired,
+# keep a short TTL. A new head or any anchor write (generation bump)
+# invalidates either immediately.
 REFUSAL_CACHE_TTL_S = 5.0
 _refusal_cache: Dict[str, Any] = {
     "head": None, "generation": -1, "record": None, "expires": 0.0}
@@ -745,7 +752,9 @@ def get_active_rules(account: Optional[str] = None,
             if _refusal_cache["head"] == head_hash \
                     and _refusal_cache["generation"] == generation \
                     and _refusal_cache["record"] is not None \
-                    and time.monotonic() < _refusal_cache["expires"]:
+                    and (_refusal_cache["record"].get("status")
+                         == "deadline_exceeded"
+                         or time.monotonic() < _refusal_cache["expires"]):
                 record = _refusal_cache["record"]
                 break
             _stats["derivations"] += 1
@@ -755,10 +764,11 @@ def get_active_rules(account: Optional[str] = None,
             # Cache stable derivations (complete and
             # anchor_incomplete alike) per head: concurrent reads
             # share one derivation even on an upgraded node.
-            # Refusals go in the negative cache (head+generation,
-            # short TTL) so queued readers share one failed derive
-            # instead of re-deriving serially; a new head or anchor
-            # write invalidates immediately.
+            # Refusals go in the negative cache (head+generation)
+            # so queued readers share one failed derive instead of
+            # re-deriving serially; a new head or anchor write
+            # invalidates immediately. deadline_exceeded has no TTL
+            # (see _refusal_cache note); mismatches expire shortly.
             if record.get("status") in ("complete", "anchor_incomplete"):
                 _cache["head"] = head_hash
                 _cache["record"] = record
@@ -767,8 +777,10 @@ def get_active_rules(account: Optional[str] = None,
                 _refusal_cache["head"] = head_hash
                 _refusal_cache["generation"] = generation
                 _refusal_cache["record"] = record
-                _refusal_cache["expires"] = \
-                    time.monotonic() + REFUSAL_CACHE_TTL_S
+                _refusal_cache["expires"] = (
+                    float("inf")
+                    if record.get("status") == "deadline_exceeded"
+                    else time.monotonic() + REFUSAL_CACHE_TTL_S)
             break
     if record.get("status") not in ("complete", "anchor_incomplete"):
         return {k: v for k, v in record.items() if not k.startswith("_")}
