@@ -67,6 +67,7 @@ Issues = "https://github.com/IDNI/tau-testnet/issues"
 # explicitly because flat-layout autodiscovery does not handle the
 # combination of root-level modules + nested packages cleanly.
 py-modules = [
+    "active_rules",
     "api_response",
     "block",
     "chain_state",

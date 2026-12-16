@@ -29,7 +29,8 @@ def _tx(account, seq, rule):
 
 def _insert_block(conn, number, prev_hash, txs):
     tx_ids = [block_module.compute_tx_hash(tx) for tx in txs]
-    block_hash = hashlib.sha256(f"block-{number}-{prev_hash}".encode()).hexdigest()
+    block_hash = hashlib.sha256(
+        f"block-{number}-{prev_hash}-{tx_ids}".encode()).hexdigest()
     data = {
         "block_hash": block_hash,
         "header": {"block_number": number, "previous_hash": prev_hash},
@@ -62,7 +63,7 @@ def _seed_chain(path, n_blocks=12):
     hashes = []
     with conn:
         for i in range(n_blocks):
-            txs = [_tx(f"acct{i % 3}", i, f"always o1[t] = i1[t] + {i}.")]
+            txs = [_tx(f"acct{i % 3}", i, f"always o{i + 1}[t] = i1[t] + {i}.")]
             h, ids = _insert_block(conn, i, prev, txs)
             hashes.append((h, prev, txs, ids))
             prev = h
@@ -193,3 +194,244 @@ def test_rpc_command_envelope(node_db):
     assert resp["data"]["status"] == "complete"
     bad = json.loads(getactiverules.execute("getactiverules a b", container=None))
     assert bad["status"] == "error"
+
+
+def _anchor_accepted(block_hash, number, prev_hash, tx, tx_hash):
+    active_rules.record_outcomes(block_hash, number, prev_hash, [{
+        "tx_hash": tx_hash, "account": tx["sender_pubkey"],
+        "sequence": tx["sequence_number"],
+        "unit_id": active_rules.unit_id(tx["operations"]["0"]),
+        "outcome": "accepted", "reason": None,
+    }])
+
+
+def _set_head(path, block_hash):
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value)"
+            " VALUES ('canonical_head_hash', ?)", (block_hash,))
+    conn.close()
+    active_rules.reset_cache()
+
+
+def test_displacement_is_candidate_only_never_inactive(node_db):
+    """andrei-idni's probe: o26=7 && o27=9, later o26=3. Partial
+    displacement may be named as a candidate; the earlier unit stays
+    present with effect unknown -- never inactive/replaced unproven."""
+    rule_a = "always o26[t] = 7 && o27[t] = 9."
+    rule_b = "always o26[t] = 3."
+    tx_a, tx_b = _tx("acctD", 0, rule_a), _tx("acctD", 1, rule_b)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        h0, ids0 = _insert_block(conn, 0, "0" * 64, [tx_a])
+        h1, ids1 = _insert_block(conn, 1, h0, [tx_b])
+    conn.close()
+    _anchor_accepted(h0, 0, "0" * 64, tx_a, ids0[0])
+    _anchor_accepted(h1, 1, h0, tx_b, ids1[0])
+    _set_head(node_db, h1)
+
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    by_text = {u["rule_text"]: u for u in rec["units"]}
+    assert set(by_text) == {rule_a, rule_b}  # both still present
+    earlier, later = by_text[rule_a], by_text[rule_b]
+    assert earlier["outputs"] == ["o26", "o27"]
+    assert earlier["effect"] == "present_effect_unknown"
+    assert earlier["displacement_candidates"] == [{
+        "candidate_unit_id": later["unit_id"],
+        "shared_outputs": ["o26"],  # o27 is not displaced even as candidate
+        "status": "candidate_only_unproven",
+    }]
+    assert later["effect"] == "present_entailed"
+    assert later["displacement_candidates"] == []
+    blob = json.dumps(rec)
+    assert "inactive" not in blob and "replaced" not in blob
+    assert {u["effect"] for u in rec["units"]} <= {
+        "proven_effective", "present_entailed", "present_effect_unknown"}
+    assert "proven_effective" not in blob  # no witness, never claimed
+
+
+def test_reorg_head_switch_ignores_fork_anchor_rows(node_db):
+    tx_common = _tx("acctR", 0, "always o1[t] = i1[t].")
+    tx_a = _tx("acctR", 1, "always o2[t] = i1[t].")
+    tx_b = _tx("acctR", 1, "always o3[t] = i1[t].")
+    conn = sqlite3.connect(node_db)
+    with conn:
+        h0, ids0 = _insert_block(conn, 0, "0" * 64, [tx_common])
+        ha, idsa = _insert_block(conn, 1, h0, [tx_a])
+        hb, idsb = _insert_block(conn, 1, h0, [tx_b])
+    conn.close()
+    _anchor_accepted(h0, 0, "0" * 64, tx_common, ids0[0])
+    _anchor_accepted(ha, 1, h0, tx_a, idsa[0])
+    _anchor_accepted(hb, 1, h0, tx_b, idsb[0])
+
+    _set_head(node_db, ha)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    assert {u["rule_text"] for u in rec["units"]} == {
+        tx_common["operations"]["0"], tx_a["operations"]["0"]}
+    assert {r["tx_hash"] for r in rec["anchor_records"]} == {ids0[0], idsa[0]}
+    assert active_rules.rule_outcome(idsa[0])["outcome"] == "accepted"
+    assert active_rules.rule_outcome(idsb[0]) is None  # fork row ignored
+
+    _set_head(node_db, hb)  # reorg: canonicality resolved at query time
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    assert {u["rule_text"] for u in rec["units"]} == {
+        tx_common["operations"]["0"], tx_b["operations"]["0"]}
+    assert {r["tx_hash"] for r in rec["anchor_records"]} == {ids0[0], idsb[0]}
+    assert active_rules.rule_outcome(idsb[0])["outcome"] == "accepted"
+    assert active_rules.rule_outcome(idsa[0]) is None
+
+    _set_head(node_db, ha)  # switch back: fork rows were ignored, not cleaned
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    assert {r["tx_hash"] for r in rec["anchor_records"]} == {ids0[0], idsa[0]}
+
+
+def test_restore_rebuild_without_anchor_tables(node_db):
+    """Restore/rebuild: presence is re-derived from canonical blocks
+    alone; attribution that only the anchor held is honestly absent,
+    never fabricated."""
+    hashes = _seed_chain(node_db, n_blocks=3)
+    before = active_rules.get_active_rules()
+    assert before["status"] == "complete" and len(before["anchor_records"]) == 3
+
+    conn = sqlite3.connect(node_db)
+    with conn:
+        conn.execute("DROP TABLE rule_anchor_v1")
+        conn.execute("DROP TABLE rule_anchor_blocks_v1")
+    conn.close()
+    active_rules.reset_cache()
+
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    assert len(rec["units"]) == 3
+    assert rec["coverage_root"] == before["coverage_root"]
+    assert rec["anchor_records"] == []
+    assert rec["anchor_root"] == active_rules.GENESIS_ROOT
+    assert active_rules.rule_outcome(hashes[0][3][0]) is None
+    assert active_rules.verify_served([u["unit_id"] for u in rec["units"]])
+
+
+def _miner_duplicate_sequence_round(monkeypatch, persist):
+    """Drive the real createblock disposition with a duplicate-sequence
+    pair: one accepted into the block, one rejected by apply. Only the
+    engine verdict and block ingestion are stubbed (as in
+    test_block_production_serialization); mempool reservation,
+    disposition, dropped recording and anchor capture are the real
+    code paths."""
+    import time
+    import types
+
+    import chain_state
+    from commands import createblock
+    from consensus.engine import (
+        ApplyBlockResult, TauConsensusEngine, TransactionOutcome)
+    from consensus.state import TauStateSnapshot
+
+    rule = "always o1[t] = i1[t]."
+    sender = "a" * 96
+    txs = []
+    for fee in (100, 1):
+        tx = {
+            "tx_type": "user_tx", "sender_pubkey": sender,
+            "sequence_number": 7,
+            "expiration_time": int(time.time()) + 3600,
+            "expire_at_height": 5000,
+            "operations": {"0": rule}, "fee_limit": fee,
+        }
+        txs.append(tx)
+        db.add_mempool_tx(json.dumps(tx), block_module.compute_tx_hash(tx),
+                          int(time.time() * 1000), fee_limit=fee)
+    hash_a, hash_b = (block_module.compute_tx_hash(tx) for tx in txs)
+
+    def _apply(self, snapshot, blk, *args, **kwargs):
+        return ApplyBlockResult(
+            next_snapshot=TauStateSnapshot(
+                state_hash="a" * 64, tau_bytes=b"",
+                metadata={
+                    "source": "test",
+                    "balances": dict(chain_state._balances),
+                    "sequence_numbers": dict(chain_state._sequence_numbers),
+                    "lifecycle_manager": chain_state._lifecycle_manager,
+                    "consensus_rules_state": chain_state._consensus_rules_state,
+                    "active_consensus_id": chain_state._active_consensus_id,
+                }),
+            outcomes=[
+                TransactionOutcome(tx_id=hash_a, status="applied"),
+                TransactionOutcome(tx_id=hash_b, status="invalid",
+                                   reason="duplicate_sequence",
+                                   receipt_logs=["sequence already used"]),
+            ],
+            accepted_tx_ids=[hash_a], skipped_tx_ids=[],
+            invalid_tx_ids=[hash_b], governance_changes={}, mempool_hints={},
+        )
+
+    def _ingest(blk):
+        if not persist:
+            return False
+        # What chain_state._process_new_block_locked does at commit:
+        # persist, move the canonical head, anchor accepted outcomes.
+        db.add_block(blk)
+        with db._db_lock:
+            db._db_conn.execute(
+                "INSERT OR REPLACE INTO chain_state (key, value)"
+                " VALUES ('canonical_head_hash', ?)", (blk.block_hash,))
+            db._db_conn.commit()
+        active_rules.record_block(blk, types.SimpleNamespace(
+            outcomes=[types.SimpleNamespace(
+                tx_id=hash_a, status="applied", reason=None)],
+            accepted_tx_ids=[hash_a]))
+        return True
+
+    monkeypatch.setattr(TauConsensusEngine, "apply_block", _apply)
+    monkeypatch.setattr(TauConsensusEngine, "query_eligibility",
+                        lambda *a, **k: True)
+    monkeypatch.setattr(chain_state, "process_new_block", _ingest)
+    active_rules.reset_cache()
+    result = createblock.create_block_from_mempool()
+    return result, hash_a, hash_b
+
+
+def test_miner_rejected_tx_anchored_via_createblock(node_state, monkeypatch):
+    result, hash_a, hash_b = _miner_duplicate_sequence_round(
+        monkeypatch, persist=True)
+    assert "block_hash" in result, result
+
+    # Rejected tx never entered the block, yet its exact verdict is
+    # anchored (merged with the accepted record under one root).
+    outcome_b = active_rules.rule_outcome(hash_b)
+    assert outcome_b["outcome"] == "rejected"
+    assert outcome_b["reason"] == "duplicate_sequence"
+    assert outcome_b["block_hash"] == result["block_hash"]
+    assert active_rules.rule_outcome(hash_a)["outcome"] == "accepted"
+
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"  # merged anchor root verifies
+    by_hash = {r["tx_hash"]: r for r in rec["anchor_records"]}
+    assert by_hash[hash_a]["outcome"] == "accepted"
+    assert by_hash[hash_b]["outcome"] == "rejected"
+    assert by_hash[hash_b]["reason"] == "duplicate_sequence"
+
+    # gettxstatus serves it on the dropped path too.
+    import types
+    from commands import gettxstatus
+    resp = json.loads(gettxstatus.execute(
+        f"gettxstatus {hash_b}", types.SimpleNamespace(db=db)))
+    assert resp["data"]["status"] == "rejected"
+    assert resp["data"]["rule_outcome"]["reason"] == "duplicate_sequence"
+
+
+def test_miner_rejected_not_anchored_when_block_fails_to_persist(
+        node_state, monkeypatch):
+    """The verdict is relative to the parent state: a block that never
+    lands anchors nothing and drops nothing."""
+    result, hash_a, hash_b = _miner_duplicate_sequence_round(
+        monkeypatch, persist=False)
+    assert "block_hash" not in result, result
+    assert active_rules.rule_outcome(hash_b) is None
+    assert db.get_dropped_tx(hash_b) is None
+    assert db.get_mempool_entry(hash_b) is not None

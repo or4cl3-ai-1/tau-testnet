@@ -20,7 +20,16 @@ apply-time anchored record only for what it cannot.
   this node produces none, so it is never claimed here),
   present_entailed (identical unit text present in the derived
   record), present_effect_unknown. There is no inactive value:
-  absence of proof is never served as proof of absence.
+  absence of proof is never served as proof of absence. A later unit
+  assigning a shared output stream makes partial displacement a
+  candidate only (named, status candidate_only_unproven) and drops
+  the earlier unit to present_effect_unknown -- never inactive or
+  replaced without proof.
+- Miner-side rejected rule txs (rejected while building a block,
+  never in it) are anchored by createblock disposition once that
+  block is canonical, merged into the block's anchor; a block that
+  fails to persist anchors nothing. Only the mining node holds these
+  verdicts, as with mempool_dropped.
 - Labelled refusals, never partial data: deadline_exceeded,
   anchor_mismatch, authoritative_mismatch.
 
@@ -34,6 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -58,6 +68,19 @@ def _h(*parts: str) -> str:
 
 def unit_id(rule_text: str) -> str:
     return hashlib.sha256(rule_text.strip().encode()).hexdigest()
+
+
+_OUTPUT_ASSIGN = re.compile(r"\bo(\d+)\s*(?:\[[^\]]*\])?\s*=(?!=)")
+
+
+def output_streams(rule_text: str) -> List[str]:
+    """Output streams a unit assigns (o26, o27, ...), sorted, deduped.
+
+    Syntactic only: sharing an output stream with a later unit makes
+    partial displacement a *candidate*, never a proven replacement.
+    """
+    return sorted({f"o{n}" for n in _OUTPUT_ASSIGN.findall(rule_text or "")},
+                  key=lambda s: int(s[1:]))
 
 
 def rule_text_of(tx: Any) -> Optional[str]:
@@ -128,17 +151,27 @@ def record_outcomes(block_hash: str, block_number: int,
         conn = _conn()
         try:
             ensure_tables(conn)
-            row = conn.execute(
-                "SELECT anchor_root FROM rule_anchor_blocks_v1 WHERE block_hash=?",
-                (parent_hash,),
+            # A block's anchor may be written in two passes: accepted txs
+            # at apply (chain_state hook), then miner-side rejected txs
+            # that never entered the block (createblock disposition).
+            # Merge with rows already anchored for this block instead of
+            # overwriting the root with only the second pass's digests.
+            existing_block = conn.execute(
+                "SELECT prev_root FROM rule_anchor_blocks_v1 WHERE block_hash=?",
+                (block_hash,),
             ).fetchone()
-            prev_root = row["anchor_root"] if row else GENESIS_ROOT
-            digests = []
+            if existing_block is not None:
+                prev_root = existing_block["prev_root"]
+            else:
+                row = conn.execute(
+                    "SELECT anchor_root FROM rule_anchor_blocks_v1 WHERE block_hash=?",
+                    (parent_hash,),
+                ).fetchone()
+                prev_root = row["anchor_root"] if row else GENESIS_ROOT
             with conn:
                 for r in records:
                     r = dict(r)
                     r["record_digest"] = _record_digest(r)
-                    digests.append(r["record_digest"])
                     conn.execute(
                         """INSERT OR REPLACE INTO rule_anchor_v1
                            (block_hash, block_number, tx_hash, account, sequence,
@@ -148,6 +181,10 @@ def record_outcomes(block_hash: str, block_number: int,
                          r.get("sequence"), r["unit_id"], r["outcome"],
                          r.get("reason"), r["record_digest"]),
                     )
+                digests = [row["record_digest"] for row in conn.execute(
+                    "SELECT record_digest FROM rule_anchor_v1 WHERE block_hash=?",
+                    (block_hash,),
+                ).fetchall()]
                 root = _h(prev_root, block_hash, *sorted(digests))
                 conn.execute(
                     """INSERT OR REPLACE INTO rule_anchor_blocks_v1
@@ -208,6 +245,50 @@ def record_block(block: Any, apply_result: Any) -> Optional[str]:
         return None
 
 
+def record_miner_rejected(block_hash: str, block_number: int,
+                          parent_hash: str, txs: List[Dict[str, Any]],
+                          rejected_details: Dict[str, Any],
+                          rejected_ids: Optional[List[str]] = None) -> Optional[str]:
+    """Anchor rule txs the miner rejected while building `block_hash`.
+
+    These txs never entered the block, so the apply hook in chain_state
+    cannot see them; only the mining node knows the verdict, exactly as
+    with mempool_dropped. Call only after the block is canonical (the
+    verdict is relative to that parent state). `rejected_details` maps
+    tx_id -> (reason, detail) as createblock builds it; tx_id is the
+    mempool tx hash, which is the hash gettxstatus looks up. Merges
+    into the block's anchor alongside the accepted records.
+    """
+    try:
+        records = []
+        for tx in txs or []:
+            if not isinstance(tx, dict):
+                continue
+            tx_id = tx.get("tx_id")
+            if tx_id not in (rejected_details or {}) \
+                    and tx_id not in (rejected_ids or []):
+                continue
+            text = rule_text_of(tx)
+            if text is None:
+                continue
+            detail = (rejected_details or {}).get(tx_id)
+            reason = detail[0] if isinstance(detail, (tuple, list)) else detail
+            records.append({
+                "tx_hash": tx_id,
+                "account": str(tx.get("sender_pubkey") or ""),
+                "sequence": tx.get("sequence_number"),
+                "unit_id": unit_id(text),
+                "outcome": "rejected",
+                "reason": reason,
+            })
+        if not records:
+            return None
+        return record_outcomes(block_hash, block_number, parent_hash, records)
+    except Exception:
+        logger.exception("active_rules: record_miner_rejected failed")
+        return None
+
+
 def _derive(deadline_ms: int) -> Dict[str, Any]:
     """One read-only pass over the canonical chain + anchor tables."""
     started = time.monotonic()
@@ -241,9 +322,12 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                 "first_block": block_hash,
                 "accounts": set(),
                 "occurrences": 0,
+                "outputs": output_streams(text),
+                "last_pos": -1,
             })
             entry["accounts"].add(str(tx.get("sender_pubkey") or ""))
             entry["occurrences"] += 1
+            entry["last_pos"] = len(submissions) - 1
         coverage_root = _h(coverage_root, block_hash, *sorted(block_units))
 
     # Anchor verification against the canonical path.
@@ -301,13 +385,35 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
     unit_list = []
     for uid in sorted(units):
         e = units[uid]
+        # Displacement is candidate-only: a later distinct unit assigning
+        # a shared output stream may partially displace this one, but
+        # derivation alone cannot prove replacement (the units may be
+        # jointly satisfiable, or the later one may itself be rejected
+        # by the engine). So the earlier unit stays present, its effect
+        # drops to present_effect_unknown, and the candidate is named.
+        # There is no inactive/replaced label without a witness.
+        candidates = []
+        for other_id, other in units.items():
+            if other_id == uid or other["last_pos"] <= e["last_pos"]:
+                continue
+            shared = [o for o in e["outputs"] if o in other["outputs"]]
+            if shared:
+                candidates.append({
+                    "candidate_unit_id": other_id,
+                    "shared_outputs": shared,
+                    "status": "candidate_only_unproven",
+                })
+        candidates.sort(key=lambda c: c["candidate_unit_id"])
         unit_list.append({
             "unit_id": uid,
             "rule_text": e["rule_text"],
             "accounts": sorted(e["accounts"]),
             "occurrences": e["occurrences"],
             "first_block": e["first_block"],
-            "effect": "present_entailed",
+            "outputs": e["outputs"],
+            "effect": ("present_effect_unknown" if candidates
+                       else "present_entailed"),
+            "displacement_candidates": candidates,
         })
 
     return {
@@ -354,8 +460,19 @@ def get_active_rules(account: Optional[str] = None,
 
 
 def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
-    """Exact anchored outcome for one tx, or None if never anchored."""
+    """Exact anchored outcome for one tx, or None if never anchored.
+
+    Canonicality is resolved at query time: rows anchored against a
+    block that a reorg has since displaced are ignored, so a fork-only
+    verdict is never served as current. (Miner-rejected rows anchor
+    against the canonical block that excluded the tx, so they resolve
+    the same way.)
+    """
     try:
+        canonical = {
+            b.get("block_hash")
+            for b in db.get_canonical_blocks_at_or_after_height(0)
+        }
         conn = _conn(read_only=True)
         try:
             have = conn.execute(
@@ -363,9 +480,10 @@ def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
             ).fetchone()
             if not have:
                 return None
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM rule_anchor_v1 WHERE tx_hash=?", (tx_hash,)
-            ).fetchone()
+            ).fetchall()
+            row = next((r for r in rows if r["block_hash"] in canonical), None)
             if row is None:
                 return None
             rec = dict(row)
