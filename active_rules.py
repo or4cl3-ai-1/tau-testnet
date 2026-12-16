@@ -51,9 +51,15 @@ apply-time anchored record only for what it cannot.
   was activated on the node) are pre_anchor/legacy: counted in
   anchor_coverage, not listed as missing, their units'
   present_effect_unknown because attribution is genuinely absent --
-  labelled, never fabricated. Complete and anchor_incomplete
-  derivations are both cached per head, so concurrent reads share
-  one derivation either way.
+  labelled, never fabricated. The watermark row is read
+  independently of the anchor tables (dropping them after
+  activation reads anchor_incomplete, not legacy); a lost watermark
+  with anchors present is a labelled refusal, never an inferred
+  boundary. Top-level attribution (none/partial/full) distinguishes
+  a fully legacy complete from a fully anchored one. Complete and
+  anchor_incomplete derivations cache per head, and every anchor
+  write invalidates the cache, so a read racing the hook self-heals
+  on the next read.
 
 Node-local index only: no consensus, wire, or engine changes. The
 anchor tables are additive (SCHEMA_VERSION unchanged), mirroring
@@ -83,6 +89,13 @@ _lock = threading.Lock()
 _anchor_lock = threading.Lock()
 _cache: Dict[str, Any] = {"head": None, "record": None}
 _stats = {"derivations": 0}
+# Earliest block this process attempted to anchor, recorded before
+# any write: if the first watermark+anchor write fails entirely, the
+# boundary is still known in-process and that block reads
+# anchor_incomplete, never legacy. (Across a restart with the DB
+# unwritable throughout, no trace can exist; that residue is
+# indistinguishable from pre-hook history.)
+_attempted_since: Optional[int] = None
 
 
 def _h(*parts: str) -> str:
@@ -185,10 +198,23 @@ def record_outcomes(block_hash: str, block_number: int,
     write; in-process, a child block also cannot anchor mid-round
     because createblock and process_new_block both hold
     chain_state._chain_lock for the whole round."""
-    _ensure_watermark(block_number)
-    with _anchor_lock:
-        return _record_outcomes_locked(block_hash, block_number,
-                                       parent_hash, records)
+    global _attempted_since
+    if _attempted_since is None or block_number < _attempted_since:
+        _attempted_since = block_number
+    try:
+        _ensure_watermark(block_number)
+    except Exception:
+        logger.exception("active_rules: watermark capture failed")
+    try:
+        with _anchor_lock:
+            return _record_outcomes_locked(block_hash, block_number,
+                                           parent_hash, records)
+    finally:
+        # Any anchor-state change (watermark, records, merge pass)
+        # invalidates the per-head cache: a read that raced the hook
+        # may have cached anchor_incomplete for this head, and it
+        # must self-heal on the next read, not at the next block.
+        _invalidate_cache()
 
 
 def _ensure_watermark(block_number: int) -> None:
@@ -196,10 +222,14 @@ def _ensure_watermark(block_number: int) -> None:
 
     Set in its own transaction, before the anchor write, so a failed
     anchor write still leaves the watermark: that block then reads
-    anchor_incomplete, not legacy. If the DB itself is unwritable
-    this also fails and pre-existing blocks read as legacy -- the
-    honest label when nothing was ever recorded. Existing indexes
-    without a watermark adopt their earliest anchored height."""
+    anchor_incomplete, not legacy. The boundary is the earliest
+    block this process attempted (_attempted_since), so a first
+    attempt whose watermark write failed does not move the boundary
+    to the next block. If anchors already exist but the watermark
+    row is absent, it is NOT recreated by inference (no
+    MIN(block_number) guess): _derive refuses labelled until an
+    operator restores it, unless this process knows the true
+    boundary from its own attempts."""
     try:
         conn = _conn()
         try:
@@ -212,8 +242,13 @@ def _ensure_watermark(block_number: int) -> None:
                     earliest = conn.execute(
                         "SELECT MIN(block_number) AS m"
                         " FROM rule_anchor_blocks_v2").fetchone()["m"]
-                    since = block_number if earliest is None else min(
-                        earliest, block_number)
+                    if earliest is not None and (
+                            _attempted_since is None
+                            or _attempted_since > earliest):
+                        return  # lost watermark: refuse, don't infer
+                    since = block_number
+                    if _attempted_since is not None:
+                        since = min(since, _attempted_since)
                     conn.execute(
                         "INSERT OR IGNORE INTO rule_anchor_meta_v2"
                         " (key, value) VALUES ('anchor_since_block', ?)",
@@ -428,27 +463,39 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
     try:
         conn = _conn(read_only=True)
         try:
-            have = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_anchor_v2'"
-            ).fetchone()
-            anchored = {}
-            if have:
-                meta = conn.execute(
+            def _has_table(name):
+                return conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table'"
-                    " AND name='rule_anchor_meta_v2'").fetchone()
-                if meta:
-                    row = conn.execute(
-                        "SELECT value FROM rule_anchor_meta_v2"
-                        " WHERE key='anchor_since_block'").fetchone()
-                    if row is not None:
-                        anchor_since_block = int(row["value"])
-                if anchor_since_block is None:
-                    # Index predates the watermark: adopt earliest
-                    # anchored height (read-only; persisted on next
-                    # capture). No anchors at all -> all legacy.
-                    anchor_since_block = conn.execute(
-                        "SELECT MIN(block_number) AS m"
-                        " FROM rule_anchor_blocks_v2").fetchone()["m"]
+                    " AND name=?", (name,)).fetchone() is not None
+            # Meta row is read independently of the anchor tables:
+            # dropping/restoring anchor tables after activation must
+            # not read as a fully legacy chain.
+            if _has_table("rule_anchor_meta_v2"):
+                row = conn.execute(
+                    "SELECT value FROM rule_anchor_meta_v2"
+                    " WHERE key='anchor_since_block'").fetchone()
+                if row is not None:
+                    anchor_since_block = int(row["value"])
+            anchored = {}
+            have_anchor = _has_table("rule_anchor_v2") and \
+                _has_table("rule_anchor_blocks_v2")
+            anchor_rows_exist = False
+            if have_anchor:
+                anchor_rows_exist = conn.execute(
+                    "SELECT 1 FROM rule_anchor_blocks_v2 LIMIT 1"
+                ).fetchone() is not None
+            if anchor_since_block is None and anchor_rows_exist:
+                # Watermark lost while anchors exist: refuse labelled
+                # rather than inferring the boundary from
+                # MIN(block_number).
+                return {"status": "anchor_mismatch",
+                        "detail": "anchor watermark missing while"
+                                  " anchor rows exist"}
+            if anchor_since_block is None and _attempted_since is not None:
+                # First capture attempt(s) failed before any write
+                # landed; boundary known in-process.
+                anchor_since_block = _attempted_since
+            if have_anchor:
                 for block_hash in canonical_hashes:
                     brow = conn.execute(
                         "SELECT * FROM rule_anchor_blocks_v2 WHERE block_hash=?",
@@ -482,17 +529,8 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                                 "detail": "anchor root mismatch",
                                 "block_hash": block_hash}
                     anchored[block_hash] = {r["tx_hash"] for r in rows}
-                    # Fold per-block roots in canonical order: the
-                    # served anchor_root is hash-chained across
-                    # blocks, recomputed at derive time so a
-                    # merge rewriting one block's root stays valid.
                     anchor_root = _h(anchor_root, block_hash,
                                      brow["anchor_root"])
-            # Completeness: every canonical block containing rule txs
-            # must have an anchor row covering each of those txs.
-            # Capture is best-effort, so a failed write, a crash after
-            # persist, a pre-feature block, or reorg-path ingest leaves
-            # a gap -- labelled anchor_incomplete, never complete.
             for block_hash, tx_hashes in rule_txs_by_block.items():
                 covered = anchored.get(block_hash, set())
                 if set(tx_hashes).issubset(covered):
@@ -500,9 +538,6 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                 number = block_meta.get(block_hash, {}).get("block_number")
                 if anchor_since_block is None or (
                         number is not None and number < anchor_since_block):
-                    # Committed before this index was activated:
-                    # attribution genuinely absent, labelled legacy
-                    # and counted, not listed as missing.
                     pre_anchor_blocks += 1
                 else:
                     missing_anchor_blocks.append(block_hash)
@@ -576,9 +611,21 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             "displacement_candidates": candidates,
         })
 
+    total_rule_txs = sum(len(v) for v in rule_txs_by_block.values())
+    covered_rule_txs = sum(
+        1 for sub in submissions if sub["tx_hash"] in by_tx)
+    if total_rule_txs == 0 or covered_rule_txs == total_rule_txs:
+        attribution = "full"
+    elif covered_rule_txs == 0:
+        attribution = "none"
+    else:
+        attribution = "partial"
     return {
         "status": ("anchor_incomplete" if missing_anchor_blocks
                    else "complete"),
+        # Attribution coverage, distinct from status: a fully legacy
+        # chain serves status complete with attribution "none".
+        "attribution": attribution,
         "missing_anchor_blocks": missing_anchor_blocks,
         "anchor_coverage": {
             "anchor_since_block": anchor_since_block,
@@ -685,7 +732,14 @@ def verify_served(served_unit_ids: List[str]) -> bool:
     return committed.issubset(set(served_unit_ids))
 
 
-def reset_cache() -> None:
+def _invalidate_cache() -> None:
     with _lock:
         _cache["head"] = None
         _cache["record"] = None
+
+
+def reset_cache() -> None:
+    """Test/reset hook: cache plus in-process watermark floor."""
+    global _attempted_since
+    _invalidate_cache()
+    _attempted_since = None
