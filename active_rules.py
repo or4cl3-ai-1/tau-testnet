@@ -62,7 +62,21 @@ apply-time anchored record only for what it cannot.
   a fully legacy complete from a fully anchored one. Complete and
   anchor_incomplete derivations cache per head, and every anchor
   write invalidates the cache, so a read racing the hook self-heals
-  on the next read.
+  on the next read. Refusals are negative-cached per head+generation
+  (short TTL) so queued readers share one failed derive.
+- Scope, plainly: this view answers present / accepted / attributed
+  with named displacement candidates. Effect is unknown by design
+  wherever a candidate exists -- present_accepted is rare when many
+  units share output streams (the payment case), and
+  proven_effective needs an engine differential witness this branch
+  does not build. It is not a view derived from what the engine
+  actually runs; that remains the open scope question.
+- Scaling limit, plainly: derive is O(chain) per new head (cold
+  ~1.55 s at 10k blocks measured; extrapolating, the 5 s default
+  deadline is reached near ~30k blocks, after which reads serve
+  labelled deadline_exceeded, negative-cached, never partial).
+  Incremental derive (only new blocks when head extends the cached
+  head) is the follow-up; it is not implemented here.
 
 Node-local index only: no consensus, wire, or engine changes. The
 anchor tables are additive (SCHEMA_VERSION unchanged), mirroring
@@ -101,6 +115,21 @@ _cache: Dict[str, Any] = {"head": None, "record": None, "generation": -1}
 # re-derives against the new anchor state.
 _generation = 0
 _generation_lock = threading.Lock()
+# Negative cache for refusals (deadline_exceeded / mismatches), keyed
+# by head + generation with a short TTL. Without it, every queued
+# reader after a refusal re-derives serially under _lock -- N readers,
+# N full O(chain) derives. A new head or any anchor write (generation
+# bump) invalidates immediately; TTL bounds staleness otherwise.
+REFUSAL_CACHE_TTL_S = 5.0
+_refusal_cache: Dict[str, Any] = {
+    "head": None, "generation": -1, "record": None, "expires": 0.0}
+# Per-head canonical hash set for _is_canonical: built once per head
+# via one recursive-CTE query, then O(1) membership instead of an
+# O(depth) walk per gettxstatus poll. Capped: past the cap the walk
+# is used (memory bound over speed).
+_CANONICAL_SET_CAP = 200_000
+_canonical_set_cache: Dict[str, Any] = {"head": None, "hashes": None}
+_canonical_set_lock = threading.Lock()
 _stats = {"derivations": 0}
 # Earliest block this process attempted to anchor, recorded before
 # any write: if the first watermark+anchor write fails entirely, the
@@ -648,6 +677,9 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                        else "present_effect_unknown"),
             "outcome_summary": summary,
             "displacement_candidates": candidates,
+            # Nearest later candidate per shared stream only --
+            # explicitly not every later stream-sharing unit.
+            "candidates_exhaustive": False,
         })
 
     total_rule_txs = sum(len(v) for v in rule_txs_by_block.values())
@@ -710,6 +742,12 @@ def get_active_rules(account: Optional[str] = None,
                     and _cache["record"] is not None:
                 record = _cache["record"]
                 break
+            if _refusal_cache["head"] == head_hash \
+                    and _refusal_cache["generation"] == generation \
+                    and _refusal_cache["record"] is not None \
+                    and time.monotonic() < _refusal_cache["expires"]:
+                record = _refusal_cache["record"]
+                break
             _stats["derivations"] += 1
             record = _derive(deadline_ms)
             if _current_generation() != generation:
@@ -717,11 +755,20 @@ def get_active_rules(account: Optional[str] = None,
             # Cache stable derivations (complete and
             # anchor_incomplete alike) per head: concurrent reads
             # share one derivation even on an upgraded node.
-            # Refusals (mismatch/deadline) are never cached.
+            # Refusals go in the negative cache (head+generation,
+            # short TTL) so queued readers share one failed derive
+            # instead of re-deriving serially; a new head or anchor
+            # write invalidates immediately.
             if record.get("status") in ("complete", "anchor_incomplete"):
                 _cache["head"] = head_hash
                 _cache["record"] = record
                 _cache["generation"] = generation
+            else:
+                _refusal_cache["head"] = head_hash
+                _refusal_cache["generation"] = generation
+                _refusal_cache["record"] = record
+                _refusal_cache["expires"] = \
+                    time.monotonic() + REFUSAL_CACHE_TTL_S
             break
     if record.get("status") not in ("complete", "anchor_incomplete"):
         return {k: v for k, v in record.items() if not k.startswith("_")}
@@ -769,6 +816,30 @@ def _is_canonical(conn: sqlite3.Connection, block_hash: str,
         head_number = row[0]
     if head_number < block_number:
         return False
+    # Per-head canonical hash set: one recursive-CTE build per head,
+    # then O(1) membership for every poll against that head. Schema
+    # verified against db.py: blocks.previous_hash (indexed),
+    # chain_state canonical_head_hash / canonical_head_number -- the
+    # same fields db.get_canonical_confirmation walks; agreement
+    # with that function is tested on a multi-fork fixture.
+    if head_number <= _CANONICAL_SET_CAP:
+        with _canonical_set_lock:
+            if _canonical_set_cache["head"] != head_hash:
+                rows = conn.execute(
+                    """WITH RECURSIVE walk(hash, num) AS (
+                           SELECT ?, ?
+                           UNION ALL
+                           SELECT b.previous_hash, w.num - 1
+                           FROM blocks b JOIN walk w
+                             ON b.block_hash = w.hash
+                           WHERE w.num > 0
+                       )
+                       SELECT hash FROM walk""",
+                    (head_hash, head_number),
+                ).fetchall()
+                _canonical_set_cache["head"] = head_hash
+                _canonical_set_cache["hashes"] = {r[0] for r in rows}
+            return block_hash in _canonical_set_cache["hashes"]
     row = conn.execute(
         """WITH RECURSIVE walk(hash, num) AS (
                SELECT ?, ?
@@ -856,3 +927,7 @@ def reset_cache() -> None:
     global _attempted_since
     _invalidate_cache()
     _attempted_since = None
+    _refusal_cache.update(
+        {"head": None, "generation": -1, "record": None, "expires": 0.0})
+    with _canonical_set_lock:
+        _canonical_set_cache.update({"head": None, "hashes": None})

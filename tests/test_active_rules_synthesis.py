@@ -840,3 +840,66 @@ def test_rule_outcome_does_not_load_whole_chain(node_db, monkeypatch):
     assert out is not None and out["outcome"] == "accepted"
     assert out["block_hash"] == hashes[1][0]
     assert active_rules.rule_outcome("f" * 64) is None
+
+
+def test_refusal_negative_cached_queued_readers_share_derive(node_db, monkeypatch):
+    _seed_chain(node_db, n_blocks=4)
+    calls = {"n": 0}
+    real_derive = active_rules._derive
+
+    def deadline_derive(deadline_ms):
+        calls["n"] += 1
+        return {"status": "deadline_exceeded"}
+
+    monkeypatch.setattr(active_rules, "_derive", deadline_derive)
+    results = []
+    threads = [threading.Thread(
+        target=lambda: results.append(active_rules.get_active_rules()))
+        for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(r["status"] == "deadline_exceeded" for r in results)
+    assert calls["n"] == 1  # negative cache: one derive, not eight
+
+
+def test_is_canonical_agrees_with_db_multi_fork(node_db):
+    conn = sqlite3.connect(node_db)
+    blocks = []  # (hash, number)
+    with conn:
+        prev = "0" * 64
+        for i in range(6):
+            h, _ = _insert_block(conn, i, prev, [])
+            blocks.append((h, i))
+            prev = h
+        # Fork from block 2, longer than canonical.
+        fork_prev = blocks[2][0]
+        for i in range(3, 9):
+            h, _ = _insert_block(conn, i, fork_prev, [_tx("fork", i, "always o9[t] = i1[t].")])
+            blocks.append((h, i))
+            fork_prev = h
+        head_hash, head_number = blocks[5]
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
+            (head_hash,))
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_number', ?)",
+            (str(head_number),))
+    conn.close()
+    read = sqlite3.connect(f"file:{node_db}?mode=ro", uri=True)
+    try:
+        for block_hash, number in blocks:
+            expected, _ = db.get_canonical_confirmation(block_hash, number)
+            assert active_rules._is_canonical(read, block_hash, number) == expected, (
+                block_hash, number)
+    finally:
+        read.close()
+
+
+def test_displacement_candidates_labelled_non_exhaustive(node_db):
+    _seed_chain(node_db, n_blocks=3)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    for unit in rec["units"]:
+        assert unit["candidates_exhaustive"] is False
