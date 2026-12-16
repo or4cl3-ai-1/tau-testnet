@@ -11,7 +11,10 @@ apply-time anchored record only for what it cannot.
 - The anchor stores one small record per rule-bearing tx at apply
   time -- tx_hash, account, sequence, unit_id, outcome, reason --
   bound per block:
-  A_H = H(parent_hash || block_hash || sorted record digests).
+  A_H = H(parent_hash || block_hash || sorted record digests), and
+  the served anchor_root folds per-block roots in canonical order
+  (hash-chained at derive time). Stored parent_hash is checked
+  against the canonical block's previous_hash, not just itself.
   The root binds the parent *hash*, not the parent root, so the
   miner-rejected merge pass rewriting a block's root can never break
   a child that anchored in between. It is an integrity check, not a
@@ -40,11 +43,17 @@ apply-time anchored record only for what it cannot.
   fails to persist anchors nothing. Only the mining node holds these
   verdicts, as with mempool_dropped.
 - Labelled refusals, never silently partial data: deadline_exceeded,
-  anchor_mismatch, authoritative_mismatch. A canonical block with
-  rule txs but no anchor row (failed capture, crash after persist,
-  block predating this index, reorg-path ingest) serves presence
+  anchor_mismatch, authoritative_mismatch. A canonical block at or
+  after the anchor watermark with rule txs but no anchor row (failed
+  capture, crash after persist, reorg-path ingest) serves presence
   labelled anchor_incomplete with the missing blocks named -- never
-  complete.
+  complete. Blocks before the watermark (committed before this index
+  was activated on the node) are pre_anchor/legacy: counted in
+  anchor_coverage, not listed as missing, their units'
+  present_effect_unknown because attribution is genuinely absent --
+  labelled, never fabricated. Complete and anchor_incomplete
+  derivations are both cached per head, so concurrent reads share
+  one derivation either way.
 
 Node-local index only: no consensus, wire, or engine changes. The
 anchor tables are additive (SCHEMA_VERSION unchanged), mirroring
@@ -142,6 +151,12 @@ def ensure_tables(conn: Optional[sqlite3.Connection] = None) -> None:
                 )"""
             )
             conn.execute(
+                """CREATE TABLE IF NOT EXISTS rule_anchor_meta_v2 (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )"""
+            )
+            conn.execute(
                 """CREATE TABLE IF NOT EXISTS rule_anchor_blocks_v2 (
                     block_hash TEXT PRIMARY KEY,
                     block_number INTEGER NOT NULL,
@@ -170,9 +185,43 @@ def record_outcomes(block_hash: str, block_number: int,
     write; in-process, a child block also cannot anchor mid-round
     because createblock and process_new_block both hold
     chain_state._chain_lock for the whole round."""
+    _ensure_watermark(block_number)
     with _anchor_lock:
         return _record_outcomes_locked(block_hash, block_number,
                                        parent_hash, records)
+
+
+def _ensure_watermark(block_number: int) -> None:
+    """Persist anchor activation height on first capture attempt.
+
+    Set in its own transaction, before the anchor write, so a failed
+    anchor write still leaves the watermark: that block then reads
+    anchor_incomplete, not legacy. If the DB itself is unwritable
+    this also fails and pre-existing blocks read as legacy -- the
+    honest label when nothing was ever recorded. Existing indexes
+    without a watermark adopt their earliest anchored height."""
+    try:
+        conn = _conn()
+        try:
+            ensure_tables(conn)
+            with conn:
+                row = conn.execute(
+                    "SELECT value FROM rule_anchor_meta_v2"
+                    " WHERE key='anchor_since_block'").fetchone()
+                if row is None:
+                    earliest = conn.execute(
+                        "SELECT MIN(block_number) AS m"
+                        " FROM rule_anchor_blocks_v2").fetchone()["m"]
+                    since = block_number if earliest is None else min(
+                        earliest, block_number)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO rule_anchor_meta_v2"
+                        " (key, value) VALUES ('anchor_since_block', ?)",
+                        (str(since),))
+        finally:
+            conn.close()
+    except Exception:
+        logger.exception("active_rules: watermark capture failed")
 
 
 def _record_outcomes_locked(block_hash: str, block_number: int,
@@ -322,6 +371,7 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
     units: Dict[str, Dict[str, Any]] = {}
     submissions: List[Dict[str, Any]] = []
     rule_txs_by_block: Dict[str, List[str]] = {}
+    block_meta: Dict[str, Dict[str, Any]] = {}
     for b in blocks:
         if (time.monotonic() - started) * 1000 > deadline_ms:
             return {"status": "deadline_exceeded"}
@@ -357,6 +407,12 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             entry["occurrences"] += 1
             entry["last_pos"] = len(submissions) - 1
         coverage_root = _h(coverage_root, block_hash, *sorted(block_units))
+        header = b.get("header") if isinstance(b.get("header"), dict) else {}
+        block_meta[block_hash] = {
+            "block_number": header.get("block_number", b.get("block_number")),
+            "previous_hash": header.get(
+                "previous_hash", b.get("previous_hash")),
+        }
         if block_rule_txs:
             rule_txs_by_block[block_hash] = block_rule_txs
 
@@ -366,6 +422,8 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
     anchor_root = GENESIS_ROOT
     anchor_records: List[Dict[str, Any]] = []
     missing_anchor_blocks: List[str] = []
+    pre_anchor_blocks = 0
+    anchor_since_block: Optional[int] = None
     canonical_hashes = [b.get("block_hash") for b in blocks]
     try:
         conn = _conn(read_only=True)
@@ -375,6 +433,22 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             ).fetchone()
             anchored = {}
             if have:
+                meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='rule_anchor_meta_v2'").fetchone()
+                if meta:
+                    row = conn.execute(
+                        "SELECT value FROM rule_anchor_meta_v2"
+                        " WHERE key='anchor_since_block'").fetchone()
+                    if row is not None:
+                        anchor_since_block = int(row["value"])
+                if anchor_since_block is None:
+                    # Index predates the watermark: adopt earliest
+                    # anchored height (read-only; persisted on next
+                    # capture). No anchors at all -> all legacy.
+                    anchor_since_block = conn.execute(
+                        "SELECT MIN(block_number) AS m"
+                        " FROM rule_anchor_blocks_v2").fetchone()["m"]
                 for block_hash in canonical_hashes:
                     brow = conn.execute(
                         "SELECT * FROM rule_anchor_blocks_v2 WHERE block_hash=?",
@@ -382,6 +456,12 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                     ).fetchone()
                     if brow is None:
                         continue
+                    if brow["parent_hash"] != block_meta.get(
+                            block_hash, {}).get("previous_hash"):
+                        return {"status": "anchor_mismatch",
+                                "detail": "anchor parent_hash does not"
+                                          " match canonical previous_hash",
+                                "block_hash": block_hash}
                     rows = conn.execute(
                         "SELECT * FROM rule_anchor_v2 WHERE block_hash=?",
                         (block_hash,),
@@ -402,7 +482,12 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                                 "detail": "anchor root mismatch",
                                 "block_hash": block_hash}
                     anchored[block_hash] = {r["tx_hash"] for r in rows}
-                    anchor_root = brow["anchor_root"]
+                    # Fold per-block roots in canonical order: the
+                    # served anchor_root is hash-chained across
+                    # blocks, recomputed at derive time so a
+                    # merge rewriting one block's root stays valid.
+                    anchor_root = _h(anchor_root, block_hash,
+                                     brow["anchor_root"])
             # Completeness: every canonical block containing rule txs
             # must have an anchor row covering each of those txs.
             # Capture is best-effort, so a failed write, a crash after
@@ -410,7 +495,16 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             # a gap -- labelled anchor_incomplete, never complete.
             for block_hash, tx_hashes in rule_txs_by_block.items():
                 covered = anchored.get(block_hash, set())
-                if not set(tx_hashes).issubset(covered):
+                if set(tx_hashes).issubset(covered):
+                    continue
+                number = block_meta.get(block_hash, {}).get("block_number")
+                if anchor_since_block is None or (
+                        number is not None and number < anchor_since_block):
+                    # Committed before this index was activated:
+                    # attribution genuinely absent, labelled legacy
+                    # and counted, not listed as missing.
+                    pre_anchor_blocks += 1
+                else:
                     missing_anchor_blocks.append(block_hash)
         finally:
             conn.close()
@@ -486,6 +580,10 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
         "status": ("anchor_incomplete" if missing_anchor_blocks
                    else "complete"),
         "missing_anchor_blocks": missing_anchor_blocks,
+        "anchor_coverage": {
+            "anchor_since_block": anchor_since_block,
+            "pre_anchor_blocks": pre_anchor_blocks,
+        },
         "head_hash": head.get("block_hash") if head else None,
         "head_number": (head.get("header", {}).get("block_number")
                         if head and isinstance(head.get("header"), dict)
@@ -514,7 +612,11 @@ def get_active_rules(account: Optional[str] = None,
         else:
             _stats["derivations"] += 1
             record = _derive(deadline_ms)
-            if record.get("status") == "complete":
+            # Cache stable derivations (complete and
+            # anchor_incomplete alike) per head: concurrent reads
+            # share one derivation even on an upgraded node.
+            # Refusals (mismatch/deadline) are never cached.
+            if record.get("status") in ("complete", "anchor_incomplete"):
                 _cache["head"] = head_hash
                 _cache["record"] = record
     if record.get("status") not in ("complete", "anchor_incomplete"):
