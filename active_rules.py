@@ -90,7 +90,17 @@ DEFAULT_DEADLINE_MS = 5000
 
 _lock = threading.Lock()
 _anchor_lock = threading.Lock()
-_cache: Dict[str, Any] = {"head": None, "record": None}
+_cache: Dict[str, Any] = {"head": None, "record": None, "generation": -1}
+# Cache generation, bumped by every anchor write. Invalidation is a
+# counter bump under a lock held only for the increment -- never
+# _lock, which a derive holds for its whole pass (up to the RPC
+# deadline). The anchor hook runs in the block-commit path; it must
+# not wait on RPC readers, and must not create a lock-order edge
+# commit -> _lock while derive holds _lock -> db locks. A derive
+# that raced a bump is neither cached nor served: the reader
+# re-derives against the new anchor state.
+_generation = 0
+_generation_lock = threading.Lock()
 _stats = {"derivations": 0}
 # Earliest block this process attempted to anchor, recorded before
 # any write: if the first watermark+anchor write fails entirely, the
@@ -499,11 +509,16 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                 # landed; boundary known in-process.
                 anchor_since_block = _attempted_since
             if have_anchor:
+                # Batch fetch: two queries total, not two per block.
+                anchor_block_rows = {
+                    r["block_hash"]: r for r in conn.execute(
+                        "SELECT * FROM rule_anchor_blocks_v2").fetchall()}
+                records_by_block: Dict[str, List[Any]] = {}
+                for r in conn.execute(
+                        "SELECT * FROM rule_anchor_v2").fetchall():
+                    records_by_block.setdefault(r["block_hash"], []).append(r)
                 for block_hash in canonical_hashes:
-                    brow = conn.execute(
-                        "SELECT * FROM rule_anchor_blocks_v2 WHERE block_hash=?",
-                        (block_hash,),
-                    ).fetchone()
+                    brow = anchor_block_rows.get(block_hash)
                     if brow is None:
                         continue
                     if brow["parent_hash"] != block_meta.get(
@@ -512,10 +527,7 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                                 "detail": "anchor parent_hash does not"
                                           " match canonical previous_hash",
                                 "block_hash": block_hash}
-                    rows = conn.execute(
-                        "SELECT * FROM rule_anchor_v2 WHERE block_hash=?",
-                        (block_hash,),
-                    ).fetchall()
+                    rows = records_by_block.get(block_hash, [])
                     digests = []
                     for row in rows:
                         rec = dict(row)
@@ -571,6 +583,26 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
         else:
             summary["rejected"] += 1
 
+    # Displacement candidates via a per-stream index of eligible
+    # (not rejected-only) units sorted by last position: the nearest
+    # later unit per shared stream is named. Naming every later
+    # stream-sharing unit is O(units^2) output when many units share
+    # a stream (the common payment case); the nearest candidate per
+    # stream is what justifies present_effect_unknown, and the list
+    # is explicitly not exhaustive.
+    import bisect
+    eligible_by_stream: Dict[str, List[Any]] = {}
+    for other_id, other in units.items():
+        other_summary = outcomes_by_unit.get(other_id, {})
+        if other_summary.get("accepted", 0) == 0 \
+                and other_summary.get("unknown", 0) == 0:
+            continue  # rejected-only: cannot displace anything
+        for stream in other["outputs"]:
+            eligible_by_stream.setdefault(stream, []).append(
+                (other["last_pos"], other_id))
+    for entries in eligible_by_stream.values():
+        entries.sort()
+
     unit_list = []
     for uid in sorted(units):
         e = units[uid]
@@ -584,21 +616,22 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
         # candidate). So the earlier unit stays present, its effect
         # drops to present_effect_unknown, and the candidate is named.
         # There is no inactive/replaced label without a witness.
-        candidates = []
-        for other_id, other in units.items():
-            if other_id == uid or other["last_pos"] <= e["last_pos"]:
-                continue
-            other_summary = outcomes_by_unit.get(other_id, {})
-            if other_summary.get("accepted", 0) == 0 \
-                    and other_summary.get("unknown", 0) == 0:
-                continue  # rejected-only: cannot displace anything
-            shared = [o for o in e["outputs"] if o in other["outputs"]]
-            if shared:
-                candidates.append({
-                    "candidate_unit_id": other_id,
-                    "shared_outputs": shared,
-                    "status": "candidate_only_unproven",
-                })
+        by_candidate: Dict[str, List[str]] = {}
+        for stream in e["outputs"]:
+            entries = eligible_by_stream.get(stream, [])
+            idx = bisect.bisect_right(entries, (e["last_pos"], uid))
+            # Skip self if it is the nearest (same unit, later
+            # occurrence already counted in last_pos, so normally
+            # impossible; kept for safety).
+            while idx < len(entries) and entries[idx][1] == uid:
+                idx += 1
+            if idx < len(entries):
+                by_candidate.setdefault(entries[idx][1], []).append(stream)
+        candidates = [{
+            "candidate_unit_id": cid,
+            "shared_outputs": sorted(shared),
+            "status": "candidate_only_unproven",
+        } for cid, shared in by_candidate.items()]
         candidates.sort(key=lambda c: c["candidate_unit_id"])
         # present_accepted: accepted occurrence present and no
         # displacement candidate detected. Acceptance/presence only --
@@ -654,17 +687,33 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
     }
 
 
+def _current_generation() -> int:
+    with _generation_lock:
+        return _generation
+
+
 def get_active_rules(account: Optional[str] = None,
                      deadline_ms: int = DEFAULT_DEADLINE_MS) -> Dict[str, Any]:
     """Cached per canonical head; concurrent cold reads share one derivation."""
     head = db.get_canonical_head()
     head_hash = head.get("block_hash") if head else None
-    with _lock:
-        if _cache["head"] == head_hash and _cache["record"] is not None:
-            record = _cache["record"]
-        else:
+    record = None
+    # Bounded retry: each pass that raced an anchor write re-derives.
+    # Anchor writes are per-block, so this terminates immediately in
+    # practice; the bound only guards pathological write churn, in
+    # which case the last derivation is served uncached.
+    for _attempt in range(5):
+        generation = _current_generation()
+        with _lock:
+            if _cache["head"] == head_hash \
+                    and _cache["generation"] == generation \
+                    and _cache["record"] is not None:
+                record = _cache["record"]
+                break
             _stats["derivations"] += 1
             record = _derive(deadline_ms)
+            if _current_generation() != generation:
+                continue  # raced an anchor write: stale, re-derive
             # Cache stable derivations (complete and
             # anchor_incomplete alike) per head: concurrent reads
             # share one derivation even on an upgraded node.
@@ -672,6 +721,8 @@ def get_active_rules(account: Optional[str] = None,
             if record.get("status") in ("complete", "anchor_incomplete"):
                 _cache["head"] = head_hash
                 _cache["record"] = record
+                _cache["generation"] = generation
+            break
     if record.get("status") not in ("complete", "anchor_incomplete"):
         return {k: v for k, v in record.items() if not k.startswith("_")}
     out = {k: v for k, v in record.items() if not k.startswith("_")}
@@ -682,6 +733,56 @@ def get_active_rules(account: Optional[str] = None,
     return out
 
 
+def _is_canonical(conn: sqlite3.Connection, block_hash: str,
+                  block_number: int) -> bool:
+    """Canonicality of one block via indexed walk from the head.
+
+    One recursive-CTE query over blocks.previous_hash (block_hash is
+    the PK), stopping at the target height -- O(depth) indexed rows
+    inside SQLite, no block JSON parsed, no whole-chain load. This
+    is the gettxstatus polling path; it must stay cheap at any
+    chain length.
+    """
+    row = conn.execute(
+        "SELECT value FROM chain_state WHERE key='canonical_head_hash'"
+    ).fetchone()
+    if row is None or not row[0]:
+        return False
+    head_hash = row[0]
+    if head_hash == block_hash:
+        return True
+    row = conn.execute(
+        "SELECT value FROM chain_state WHERE key='canonical_head_number'"
+    ).fetchone()
+    head_number = None
+    if row is not None:
+        try:
+            head_number = int(row[0])
+        except (TypeError, ValueError):
+            head_number = None
+    if head_number is None:
+        row = conn.execute(
+            "SELECT block_number FROM blocks WHERE block_hash=?",
+            (head_hash,)).fetchone()
+        if row is None:
+            return False
+        head_number = row[0]
+    if head_number < block_number:
+        return False
+    row = conn.execute(
+        """WITH RECURSIVE walk(hash, num) AS (
+               SELECT ?, ?
+               UNION ALL
+               SELECT b.previous_hash, w.num - 1
+               FROM blocks b JOIN walk w ON b.block_hash = w.hash
+               WHERE w.num > ?
+           )
+           SELECT hash FROM walk WHERE num = ?""",
+        (head_hash, head_number, block_number, block_number),
+    ).fetchone()
+    return row is not None and row[0] == block_hash
+
+
 def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
     """Exact anchored outcome for one tx, or None if never anchored.
 
@@ -689,13 +790,11 @@ def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
     block that a reorg has since displaced are ignored, so a fork-only
     verdict is never served as current. (Miner-rejected rows anchor
     against the canonical block that excluded the tx, so they resolve
-    the same way.)
+    the same way.) Indexed lookup only (rule_anchor_v2 PK starts with
+    tx_hash; canonicality via _is_canonical) -- no whole-chain load,
+    so gettxstatus polling does not amplify with chain length.
     """
     try:
-        canonical = {
-            b.get("block_hash")
-            for b in db.get_canonical_blocks_at_or_after_height(0)
-        }
         conn = _conn(read_only=True)
         try:
             have = conn.execute(
@@ -706,7 +805,10 @@ def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
             rows = conn.execute(
                 "SELECT * FROM rule_anchor_v2 WHERE tx_hash=?", (tx_hash,)
             ).fetchall()
-            row = next((r for r in rows if r["block_hash"] in canonical), None)
+            row = next(
+                (r for r in rows
+                 if _is_canonical(conn, r["block_hash"], r["block_number"])),
+                None)
             if row is None:
                 return None
             rec = dict(row)
@@ -739,9 +841,14 @@ def verify_served(served_unit_ids: List[str]) -> bool:
 
 
 def _invalidate_cache() -> None:
-    with _lock:
-        _cache["head"] = None
-        _cache["record"] = None
+    """Bump the cache generation. Commit-path safe: takes only the
+    generation lock, held for the increment, never _lock (which a
+    derive holds for its whole pass). Stale cache entries are
+    ignored by generation mismatch; in-flight derivations detect
+    the bump and re-derive rather than caching or serving stale. """
+    global _generation
+    with _generation_lock:
+        _generation += 1
 
 
 def reset_cache() -> None:
