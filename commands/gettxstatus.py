@@ -123,6 +123,13 @@ def execute(raw_command: str, container):
                 "confirmations": max(1, confirmations),
             }
             data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
+            try:
+                import active_rules
+                outcome = active_rules.rule_outcome(tx_hash)
+                if outcome is not None:
+                    data["rule_outcome"] = outcome
+            except Exception:
+                logger.exception("rule_outcome lookup failed for %s", tx_hash)
             return api_response.success_response("gettxstatus", data)
 
         # 3. Dropped without being mined?
