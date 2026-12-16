@@ -1,30 +1,33 @@
 # active_rules (Bounty 02 synthesis) — sandbox test summary
 
-Recorded so the numbers are checkable without a raw log in the repo.
-Environment: sandbox venv, Python 3.12 (repo targets 3.15), mock
-validator path, native Tau engine absent, libp2p not installed
-(`libp2p==0.8.0` pins an older fastecdsa needing GMP headers absent
-in the sandbox) — 98 test files fail collection, all
-`ModuleNotFoundError: No module named 'libp2p'`. Full suite still
-owed in a Python 3.15 / libp2p-capable environment (CI).
+Sandbox-only record so numbers are checkable without a raw log.
+**Stays out of any upstream PR.** Environment: sandbox venv,
+Python 3.12 (repo targets 3.15), mock validator path, native Tau
+engine absent, libp2p not installed — 98 test files fail collection,
+all `ModuleNotFoundError: No module named 'libp2p'`. Full suite
+still owed in Python 3.15 / libp2p-capable environment (CI).
+`data/genesis.json` copied from `networks/tau-testnet-v2/` in both
+checkouts (gitignored) before running.
 
 ## Focused
 
-- `tests/test_active_rules_synthesis.py`: 17 passed.
-- Synthesis + `tests/test_gettxstatus.py`: 28 passed.
+- `tests/test_active_rules_synthesis.py`: 23 passed.
+- Synthesis + `tests/test_gettxstatus.py`: 34 passed.
 
-## Full suite (`-p no:asyncio --continue-on-collection-errors`)
+## Full suite vs main baseline
 
-- Before review fixes (commit 2a3fd63): 139 failed, 4,894 passed,
-  215 skipped, 121 errors. Baseline on unmodified 82c6313 in the
-  same venv: 139 failed, 4,889 passed, 215 skipped, 121 errors;
-  failed/error lists byte-identical. One of the 139 was this
-  branch's own (`active_rules` missing from `pyproject.toml`
-  py-modules), fixed in 2a3fd63.
-- After review fixes: **138 failed, 4,899 passed, 215 skipped,
-  121 errors** (443.76s). The delta vs the pre-fix run is exactly
-  the packaging fix (-1 failed) and the 4 new review tests
-  (+4 passed, plus the +1 packaging pass): no new failures.
-  Remaining failures/errors are pre-existing sandbox limits
-  (native module absent, libp2p collection, genesis/balance
-  assumptions), unchanged from baseline.
+`-p no:asyncio --continue-on-collection-errors`, same venv:
+
+- Baseline main `813015b` (clean worktree): **138 failed, 4,882
+  passed, 215 skipped, 121 errors** (442.77s).
+- Branch `synthesis-b02` (round-2 fixes): **138 failed, 4,905
+  passed, 215 skipped, 121 errors** (445.25s).
+
+Delta is exactly the 23 synthesis tests (+23 passed); failed,
+skipped, and error counts identical — no new failures, no fixed
+failures claimed. Remaining failures/errors are pre-existing
+sandbox limits (native module absent, libp2p collection, Python
+3.12 vs 3.15), present on unmodified main.
+
+Earlier summaries compared against branch commits (`82c6313` /
+`2a3fd63`) and mislabelled one run; superseded by this baseline.

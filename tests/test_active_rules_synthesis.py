@@ -306,10 +306,14 @@ def test_restore_rebuild_without_anchor_tables(node_db):
     active_rules.reset_cache()
 
     rec = active_rules.get_active_rules()
-    # Presence re-derived, but attribution is gone: labelled partial,
-    # never complete (review issue 1).
-    assert rec["status"] == "anchor_incomplete"
-    assert set(rec["missing_anchor_blocks"]) == {h for h, *_ in hashes}
+    # Presence re-derived, attribution gone. With no anchor index at
+    # all this is indistinguishable from a pre-hook chain, so blocks
+    # label pre_anchor/legacy (round-2 issue 1) -- counted, not
+    # missing, outcomes unknown, never fabricated.
+    assert rec["status"] == "complete"
+    assert rec["missing_anchor_blocks"] == []
+    assert rec["anchor_coverage"] == {
+        "anchor_since_block": None, "pre_anchor_blocks": 3}
     assert len(rec["units"]) == 3
     assert all(u["effect"] == "present_effect_unknown"
                for u in rec["units"])
@@ -317,8 +321,6 @@ def test_restore_rebuild_without_anchor_tables(node_db):
     assert rec["anchor_records"] == []
     assert rec["anchor_root"] == active_rules.GENESIS_ROOT
     assert active_rules.rule_outcome(hashes[0][3][0]) is None
-    assert not active_rules.verify_served(
-        [u["unit_id"] for u in rec["units"]])
 
 
 def _miner_duplicate_sequence_round(monkeypatch, persist):
@@ -529,3 +531,138 @@ def test_displacement_symmetric_equality_detected(node_db):
     assert by_text[rule_a]["effect"] == "present_effect_unknown"
     assert by_text[rule_a]["displacement_candidates"][0][
         "shared_outputs"] == ["o26"]
+
+
+def _seed_prehook_chain(path, n_blocks=5):
+    """Canonical chain with rule txs, no anchor capture at all
+    (node upgraded after these blocks committed)."""
+    conn = sqlite3.connect(path)
+    prev = "0" * 64
+    hashes = []
+    with conn:
+        for i in range(n_blocks):
+            txs = [_tx(f"acct{i % 2}", i, f"always o{i + 1}[t] = i1[t] + {i}.")]
+            h, ids = _insert_block(conn, i, prev, txs)
+            hashes.append((h, prev, txs, ids))
+            prev = h
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value)"
+            " VALUES ('canonical_head_hash', ?)", (prev,))
+    conn.close()
+    active_rules.reset_cache()
+    return hashes
+
+
+def test_prehook_chain_labelled_legacy_not_missing(node_db):
+    """Round-2 issue 1: pre-hook blocks are pre_anchor/legacy, not
+    missing; view usable, attribution honestly absent."""
+    _seed_prehook_chain(node_db, n_blocks=5)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete", rec
+    assert rec["missing_anchor_blocks"] == []
+    cov = rec["anchor_coverage"]
+    assert cov["pre_anchor_blocks"] == 5
+    assert cov["anchor_since_block"] is None
+    assert len(rec["units"]) == 5
+    assert all(u["effect"] == "present_effect_unknown"
+               for u in rec["units"])  # outcomes genuinely unknown
+
+
+def test_prehook_then_anchored_watermark(node_db):
+    """Blocks before activation watermark legacy; anchored after."""
+    hashes = _seed_prehook_chain(node_db, n_blocks=3)
+    conn = sqlite3.connect(node_db)
+    tx = _tx("acctN", 9, "always o9[t] = i1[t].")
+    with conn:
+        h3, ids3 = _insert_block(conn, 3, hashes[-1][0], [tx])
+    conn.close()
+    _anchor_accepted(h3, 3, hashes[-1][0], tx, ids3[0])
+    _set_head(node_db, h3)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete", rec
+    assert rec["anchor_coverage"]["anchor_since_block"] == 3
+    assert rec["anchor_coverage"]["pre_anchor_blocks"] == 3
+    by_text = {u["rule_text"]: u for u in rec["units"]}
+    assert by_text["always o9[t] = i1[t]."]["effect"] == "present_entailed"
+
+
+def test_incomplete_derivation_cached_single_flight(node_db):
+    """Round-2 issue 1: stable anchor_incomplete derivations cache
+    per head; concurrent reads share one derivation."""
+    hashes = _seed_chain(node_db, n_blocks=10)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        conn.execute("DELETE FROM rule_anchor_v2 WHERE block_hash=?",
+                     (hashes[5][0],))
+        conn.execute("DELETE FROM rule_anchor_blocks_v2 WHERE block_hash=?",
+                     (hashes[5][0],))
+    conn.close()
+    active_rules.reset_cache()
+    before = active_rules._stats["derivations"]
+    results = []
+    threads = [threading.Thread(
+        target=lambda: results.append(
+            active_rules.get_active_rules()["status"]))
+        for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == ["anchor_incomplete"] * 16
+    assert active_rules._stats["derivations"] - before == 1
+
+
+def test_anchor_parent_hash_checked_against_canonical(node_db):
+    """Round-2 issue 2: stored parent_hash must match canonical
+    previous_hash, not just verify against itself."""
+    hashes = _seed_chain(node_db, n_blocks=3)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        # Rewrite block 1's anchor row with a forged parent and a
+        # root recomputed to match it (self-consistent, wrong parent).
+        rows = conn.execute(
+            "SELECT record_digest FROM rule_anchor_v2 WHERE block_hash=?",
+            (hashes[1][0],)).fetchall()
+        forged_root = active_rules._h(
+            "f" * 64, hashes[1][0], *[r[0] for r in rows])
+        conn.execute(
+            "UPDATE rule_anchor_blocks_v2 SET parent_hash=?, anchor_root=?"
+            " WHERE block_hash=?", ("f" * 64, forged_root, hashes[1][0]))
+    conn.close()
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_mismatch", rec
+
+
+def test_anchor_root_folds_across_blocks(node_db):
+    """Round-2 issue 2: served anchor_root is a fold over per-block
+    roots in canonical order (hash-chained), not just the last one."""
+    hashes = _seed_chain(node_db, n_blocks=3)
+    rec = active_rules.get_active_rules()
+    conn = sqlite3.connect(node_db)
+    conn.row_factory = sqlite3.Row
+    roots = [conn.execute(
+        "SELECT anchor_root FROM rule_anchor_blocks_v2 WHERE block_hash=?",
+        (h,)).fetchone()["anchor_root"] for h, *_ in hashes]
+    conn.close()
+    fold = active_rules.GENESIS_ROOT
+    for (h, *_), root in zip(hashes, roots):
+        fold = active_rules._h(fold, h, root)
+    assert rec["anchor_root"] == fold
+    assert rec["anchor_root"] != roots[-1]
+
+
+def test_anchor_write_failure_block_still_commits(node_state, monkeypatch):
+    """Round-2 issue 3: anchor write fails during real commit; block
+    stays committed, read labelled anchor_incomplete."""
+    def boom(*a, **k):
+        raise RuntimeError("anchor disk full")
+    monkeypatch.setattr(active_rules, "_record_outcomes_locked", boom)
+    result, hash_a, hash_b = _miner_duplicate_sequence_round(
+        monkeypatch, persist=True)
+    assert "block_hash" in result, result  # commit not blocked
+    assert db.get_canonical_head()["block_hash"] == result["block_hash"]
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_incomplete", rec
+    assert result["block_hash"] in rec["missing_anchor_blocks"]
