@@ -151,7 +151,7 @@ def test_altered_outcome_reason_refused(node_db):
     conn = sqlite3.connect(node_db)
     with conn:
         conn.execute(
-            "UPDATE rule_anchor_v1 SET reason='forged' WHERE tx_hash=?",
+            "UPDATE rule_anchor_v2 SET reason='forged' WHERE tx_hash=?",
             (hashes[1][3][0],),
         )
     conn.close()
@@ -300,28 +300,35 @@ def test_restore_rebuild_without_anchor_tables(node_db):
 
     conn = sqlite3.connect(node_db)
     with conn:
-        conn.execute("DROP TABLE rule_anchor_v1")
-        conn.execute("DROP TABLE rule_anchor_blocks_v1")
+        conn.execute("DROP TABLE rule_anchor_v2")
+        conn.execute("DROP TABLE rule_anchor_blocks_v2")
     conn.close()
     active_rules.reset_cache()
 
     rec = active_rules.get_active_rules()
-    assert rec["status"] == "complete"
+    # Presence re-derived, but attribution is gone: labelled partial,
+    # never complete (review issue 1).
+    assert rec["status"] == "anchor_incomplete"
+    assert set(rec["missing_anchor_blocks"]) == {h for h, *_ in hashes}
     assert len(rec["units"]) == 3
+    assert all(u["effect"] == "present_effect_unknown"
+               for u in rec["units"])
     assert rec["coverage_root"] == before["coverage_root"]
     assert rec["anchor_records"] == []
     assert rec["anchor_root"] == active_rules.GENESIS_ROOT
     assert active_rules.rule_outcome(hashes[0][3][0]) is None
-    assert active_rules.verify_served([u["unit_id"] for u in rec["units"]])
+    assert not active_rules.verify_served(
+        [u["unit_id"] for u in rec["units"]])
 
 
 def _miner_duplicate_sequence_round(monkeypatch, persist):
     """Drive the real createblock disposition with a duplicate-sequence
-    pair: one accepted into the block, one rejected by apply. Only the
-    engine verdict and block ingestion are stubbed (as in
-    test_block_production_serialization); mempool reservation,
-    disposition, dropped recording and anchor capture are the real
-    code paths."""
+    pair: one accepted into the block, one rejected by apply. Only
+    engine verdicts are stubbed (apply outcomes, header check,
+    eligibility); mempool reservation, the real
+    chain_state.process_new_block durable commit and its anchor hook,
+    disposition, dropped recording and miner-rejected capture are the
+    real code paths."""
     import time
     import types
 
@@ -369,27 +376,22 @@ def _miner_duplicate_sequence_round(monkeypatch, persist):
             invalid_tx_ids=[hash_b], governance_changes={}, mempool_hints={},
         )
 
-    def _ingest(blk):
-        if not persist:
-            return False
-        # What chain_state._process_new_block_locked does at commit:
-        # persist, move the canonical head, anchor accepted outcomes.
-        db.add_block(blk)
-        with db._db_lock:
-            db._db_conn.execute(
-                "INSERT OR REPLACE INTO chain_state (key, value)"
-                " VALUES ('canonical_head_hash', ?)", (blk.block_hash,))
-            db._db_conn.commit()
-        active_rules.record_block(blk, types.SimpleNamespace(
-            outcomes=[types.SimpleNamespace(
-                tx_id=hash_a, status="applied", reason=None)],
-            accepted_tx_ids=[hash_a]))
-        return True
+    if not persist:
+        # Failed-persist round: ingestion refuses the block, so the
+        # real commit hook never runs and nothing anchors/drops.
+        monkeypatch.setattr(chain_state, "process_new_block",
+                            lambda blk: False)
+    # persist=True: no ingestion stub at all -- the real
+    # chain_state.process_new_block runs, including the durable
+    # commit and the active_rules anchor hook after it.
 
     monkeypatch.setattr(TauConsensusEngine, "apply_block", _apply)
+    # Header/proof verdict is the engine's; stub only that, so the
+    # real process_new_block commit path and anchor hook run.
+    monkeypatch.setattr(TauConsensusEngine, "verify_block_header",
+                        lambda *a, **k: True)
     monkeypatch.setattr(TauConsensusEngine, "query_eligibility",
                         lambda *a, **k: True)
-    monkeypatch.setattr(chain_state, "process_new_block", _ingest)
     active_rules.reset_cache()
     result = createblock.create_block_from_mempool()
     return result, hash_a, hash_b
@@ -435,3 +437,95 @@ def test_miner_rejected_not_anchored_when_block_fails_to_persist(
     assert active_rules.rule_outcome(hash_b) is None
     assert db.get_dropped_tx(hash_b) is None
     assert db.get_mempool_entry(hash_b) is not None
+
+
+def test_missing_anchor_row_is_labelled_partial_never_complete(node_db):
+    """Review issue 1: a canonical block with rule txs but no anchor
+    row (failed capture / crash after persist / pre-feature block)
+    must not serve as complete."""
+    hashes = _seed_chain(node_db, n_blocks=3)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        conn.execute("DELETE FROM rule_anchor_v2 WHERE block_hash=?",
+                     (hashes[1][0],))
+        conn.execute("DELETE FROM rule_anchor_blocks_v2 WHERE block_hash=?",
+                     (hashes[1][0],))
+    conn.close()
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "anchor_incomplete"
+    assert hashes[1][0] in rec["missing_anchor_blocks"]
+    assert len(rec["units"]) == 3  # presence still derived, labelled
+    assert not active_rules.verify_served(
+        [u["unit_id"] for u in rec["units"]])
+
+
+def test_rejected_only_unit_not_present_entailed(node_db):
+    """Review issue 3: a unit whose only committed occurrence was
+    rejected must not read present_entailed."""
+    rule = "always o5[t] = i1[t]."
+    tx = _tx("acctZ", 0, rule)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        h, ids = _insert_block(conn, 0, "0" * 64, [tx])
+    conn.close()
+    active_rules.record_outcomes(h, 0, "0" * 64, [{
+        "tx_hash": ids[0], "account": "acctZ", "sequence": 0,
+        "unit_id": active_rules.unit_id(rule),
+        "outcome": "rejected", "reason": "invalid_rule",
+    }])
+    _set_head(node_db, h)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    (unit,) = rec["units"]
+    assert unit["effect"] == "present_effect_unknown"
+    assert unit["outcome_summary"] == {
+        "accepted": 0, "rejected": 1, "unknown": 0}
+    assert rec["anchor_records"][0]["outcome"] == "rejected"
+
+
+def test_merge_after_child_anchor_does_not_break_chain(node_db):
+    """Review issue 4: miner-rejected merge rewriting a block's root
+    after a child anchored must not refuse every read."""
+    tx0 = _tx("acctM", 0, "always o1[t] = i1[t].")
+    tx1 = _tx("acctM", 1, "always o2[t] = i1[t].")
+    conn = sqlite3.connect(node_db)
+    with conn:
+        h0, ids0 = _insert_block(conn, 0, "0" * 64, [tx0])
+        h1, ids1 = _insert_block(conn, 1, h0, [tx1])
+    conn.close()
+    _anchor_accepted(h0, 0, "0" * 64, tx0, ids0[0])   # first pass
+    _anchor_accepted(h1, 1, h0, tx1, ids1[0])          # child anchors
+    # second pass: miner-rejected merge into block 0 rewrites its root
+    active_rules.record_outcomes(h0, 0, "0" * 64, [{
+        "tx_hash": "f" * 64, "account": "acctM", "sequence": 0,
+        "unit_id": active_rules.unit_id(tx0["operations"]["0"]),
+        "outcome": "rejected", "reason": "duplicate_sequence",
+    }])
+    _set_head(node_db, h1)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete", rec
+    assert len(rec["anchor_records"]) == 3
+
+
+def test_displacement_symmetric_equality_detected(node_db):
+    """Review issue 5: `i1[t] = o26[t]` assigns o26 just as
+    `o26[t] = i1[t]` does; displacement candidacy must see it."""
+    rule_a = "always o26[t] = 7 && o27[t] = 9."
+    rule_b = "always i1[t] = o26[t]."
+    tx_a, tx_b = _tx("acctS", 0, rule_a), _tx("acctS", 1, rule_b)
+    conn = sqlite3.connect(node_db)
+    with conn:
+        h0, ids0 = _insert_block(conn, 0, "0" * 64, [tx_a])
+        h1, ids1 = _insert_block(conn, 1, h0, [tx_b])
+    conn.close()
+    _anchor_accepted(h0, 0, "0" * 64, tx_a, ids0[0])
+    _anchor_accepted(h1, 1, h0, tx_b, ids1[0])
+    _set_head(node_db, h1)
+    rec = active_rules.get_active_rules()
+    assert rec["status"] == "complete"
+    by_text = {u["rule_text"]: u for u in rec["units"]}
+    assert by_text[rule_b]["outputs"] == ["o26"]
+    assert by_text[rule_a]["effect"] == "present_effect_unknown"
+    assert by_text[rule_a]["displacement_candidates"][0][
+        "shared_outputs"] == ["o26"]

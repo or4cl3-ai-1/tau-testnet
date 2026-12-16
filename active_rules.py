@@ -10,8 +10,14 @@ apply-time anchored record only for what it cannot.
   the read path writes 0 bytes.
 - The anchor stores one small record per rule-bearing tx at apply
   time -- tx_hash, account, sequence, unit_id, outcome, reason --
-  hash-chained per block:
-  A_H = H(A_parent || block_hash || sorted record digests).
+  bound per block:
+  A_H = H(parent_hash || block_hash || sorted record digests).
+  The root binds the parent *hash*, not the parent root, so the
+  miner-rejected merge pass rewriting a block's root can never break
+  a child that anchored in between. It is an integrity check, not a
+  commitment or proof: the digests are unkeyed and node-local, so it
+  detects partial corruption / altered records, not an adversary
+  with DB write access who recomputes the whole index.
   No rule text, no presence list, no checkpoint. This is the part
   derivation cannot recover: exact attribution inside a
   duplicate-sequence group, and rejection outcomes/reasons for txs
@@ -19,7 +25,10 @@ apply-time anchored record only for what it cannot.
 - Effect is three-valued: proven_effective (only with a witness;
   this node produces none, so it is never claimed here),
   present_entailed (identical unit text present in the derived
-  record), present_effect_unknown. There is no inactive value:
+  record with at least one accepted occurrence; a unit whose only
+  occurrences were rejected drops to present_effect_unknown with an
+  outcome_summary naming the rejected count),
+  present_effect_unknown. There is no inactive value:
   absence of proof is never served as proof of absence. A later unit
   assigning a shared output stream makes partial displacement a
   candidate only (named, status candidate_only_unproven) and drops
@@ -30,8 +39,12 @@ apply-time anchored record only for what it cannot.
   block is canonical, merged into the block's anchor; a block that
   fails to persist anchors nothing. Only the mining node holds these
   verdicts, as with mempool_dropped.
-- Labelled refusals, never partial data: deadline_exceeded,
-  anchor_mismatch, authoritative_mismatch.
+- Labelled refusals, never silently partial data: deadline_exceeded,
+  anchor_mismatch, authoritative_mismatch. A canonical block with
+  rule txs but no anchor row (failed capture, crash after persist,
+  block predating this index, reorg-path ingest) serves presence
+  labelled anchor_incomplete with the missing blocks named -- never
+  complete.
 
 Node-local index only: no consensus, wire, or engine changes. The
 anchor tables are additive (SCHEMA_VERSION unchanged), mirroring
@@ -58,6 +71,7 @@ GENESIS_ROOT = "0" * 64
 DEFAULT_DEADLINE_MS = 5000
 
 _lock = threading.Lock()
+_anchor_lock = threading.Lock()
 _cache: Dict[str, Any] = {"head": None, "record": None}
 _stats = {"derivations": 0}
 
@@ -70,16 +84,20 @@ def unit_id(rule_text: str) -> str:
     return hashlib.sha256(rule_text.strip().encode()).hexdigest()
 
 
-_OUTPUT_ASSIGN = re.compile(r"\bo(\d+)\s*(?:\[[^\]]*\])?\s*=(?!=)")
+_OUTPUT_TOKEN = re.compile(r"\bo(\d+)\b")
 
 
 def output_streams(rule_text: str) -> List[str]:
-    """Output streams a unit assigns (o26, o27, ...), sorted, deduped.
+    """Output streams a unit mentions (o26, o27, ...), sorted, deduped.
 
-    Syntactic only: sharing an output stream with a later unit makes
-    partial displacement a *candidate*, never a proven replacement.
+    Syntactic only, and deliberately over-inclusive: Tau equality is
+    symmetric, so `i1[t] = o26[t]` constrains o26 exactly as
+    `o26[t] = i1[t]` does, and other syntactic forms may too. Any oN
+    token counts. Over-inclusion only ever downgrades an earlier unit
+    to present_effect_unknown with a named candidate -- the safe
+    direction; it never proves displacement or replacement.
     """
-    return sorted({f"o{n}" for n in _OUTPUT_ASSIGN.findall(rule_text or "")},
+    return sorted({f"o{n}" for n in _OUTPUT_TOKEN.findall(rule_text or "")},
                   key=lambda s: int(s[1:]))
 
 
@@ -110,7 +128,7 @@ def ensure_tables(conn: Optional[sqlite3.Connection] = None) -> None:
     try:
         with conn:
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS rule_anchor_v1 (
+                """CREATE TABLE IF NOT EXISTS rule_anchor_v2 (
                     block_hash TEXT NOT NULL,
                     block_number INTEGER NOT NULL,
                     tx_hash TEXT NOT NULL,
@@ -124,10 +142,10 @@ def ensure_tables(conn: Optional[sqlite3.Connection] = None) -> None:
                 )"""
             )
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS rule_anchor_blocks_v1 (
+                """CREATE TABLE IF NOT EXISTS rule_anchor_blocks_v2 (
                     block_hash TEXT PRIMARY KEY,
                     block_number INTEGER NOT NULL,
-                    prev_root TEXT NOT NULL,
+                    parent_hash TEXT NOT NULL,
                     anchor_root TEXT NOT NULL
                 )"""
             )
@@ -146,7 +164,20 @@ def _record_digest(r: Dict[str, Any]) -> str:
 def record_outcomes(block_hash: str, block_number: int,
                     parent_hash: str, records: List[Dict[str, Any]]) -> Optional[str]:
     """Anchor one block's rule-tx outcomes at apply time. Best effort:
-    node-local index, never raises into the apply path."""
+    node-local index, never raises into the apply path. Serialized on
+    _anchor_lock so the two passes (accepted at apply, miner-rejected
+    at createblock disposition) cannot interleave with another anchor
+    write; in-process, a child block also cannot anchor mid-round
+    because createblock and process_new_block both hold
+    chain_state._chain_lock for the whole round."""
+    with _anchor_lock:
+        return _record_outcomes_locked(block_hash, block_number,
+                                       parent_hash, records)
+
+
+def _record_outcomes_locked(block_hash: str, block_number: int,
+                            parent_hash: str,
+                            records: List[Dict[str, Any]]) -> Optional[str]:
     try:
         conn = _conn()
         try:
@@ -156,24 +187,15 @@ def record_outcomes(block_hash: str, block_number: int,
             # that never entered the block (createblock disposition).
             # Merge with rows already anchored for this block instead of
             # overwriting the root with only the second pass's digests.
-            existing_block = conn.execute(
-                "SELECT prev_root FROM rule_anchor_blocks_v1 WHERE block_hash=?",
-                (block_hash,),
-            ).fetchone()
-            if existing_block is not None:
-                prev_root = existing_block["prev_root"]
-            else:
-                row = conn.execute(
-                    "SELECT anchor_root FROM rule_anchor_blocks_v1 WHERE block_hash=?",
-                    (parent_hash,),
-                ).fetchone()
-                prev_root = row["anchor_root"] if row else GENESIS_ROOT
+            # The root binds parent_hash (not the parent root), so this
+            # merge rewriting the root cannot break a child block that
+            # anchored against the first pass.
             with conn:
                 for r in records:
                     r = dict(r)
                     r["record_digest"] = _record_digest(r)
                     conn.execute(
-                        """INSERT OR REPLACE INTO rule_anchor_v1
+                        """INSERT OR REPLACE INTO rule_anchor_v2
                            (block_hash, block_number, tx_hash, account, sequence,
                             unit_id, outcome, reason, record_digest)
                            VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -182,15 +204,15 @@ def record_outcomes(block_hash: str, block_number: int,
                          r.get("reason"), r["record_digest"]),
                     )
                 digests = [row["record_digest"] for row in conn.execute(
-                    "SELECT record_digest FROM rule_anchor_v1 WHERE block_hash=?",
+                    "SELECT record_digest FROM rule_anchor_v2 WHERE block_hash=?",
                     (block_hash,),
                 ).fetchall()]
-                root = _h(prev_root, block_hash, *sorted(digests))
+                root = _h(parent_hash, block_hash, *sorted(digests))
                 conn.execute(
-                    """INSERT OR REPLACE INTO rule_anchor_blocks_v1
-                       (block_hash, block_number, prev_root, anchor_root)
+                    """INSERT OR REPLACE INTO rule_anchor_blocks_v2
+                       (block_hash, block_number, parent_hash, anchor_root)
                        VALUES (?,?,?,?)""",
-                    (block_hash, block_number, prev_root, root),
+                    (block_hash, block_number, parent_hash, root),
                 )
             return root
         finally:
@@ -292,23 +314,29 @@ def record_miner_rejected(block_hash: str, block_number: int,
 def _derive(deadline_ms: int) -> Dict[str, Any]:
     """One read-only pass over the canonical chain + anchor tables."""
     started = time.monotonic()
+    import block as block_module
+
     blocks = db.get_canonical_blocks_at_or_after_height(0)
     head = blocks[-1] if blocks else None
     coverage_root = GENESIS_ROOT
     units: Dict[str, Dict[str, Any]] = {}
     submissions: List[Dict[str, Any]] = []
+    rule_txs_by_block: Dict[str, List[str]] = {}
     for b in blocks:
         if (time.monotonic() - started) * 1000 > deadline_ms:
             return {"status": "deadline_exceeded"}
         block_hash = b.get("block_hash") or ""
         block_units = []
+        block_rule_txs = []
         for tx in b.get("transactions") or []:
             text = rule_text_of(tx)
             if text is None:
                 continue
             uid = unit_id(text)
             block_units.append(uid)
+            block_rule_txs.append(block_module.compute_tx_hash(tx))
             submissions.append({
+                "tx_hash": block_module.compute_tx_hash(tx),
                 "account": str(tx.get("sender_pubkey") or ""),
                 "sequence": tx.get("sequence_number"),
                 "unit_id": uid,
@@ -329,30 +357,33 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             entry["occurrences"] += 1
             entry["last_pos"] = len(submissions) - 1
         coverage_root = _h(coverage_root, block_hash, *sorted(block_units))
+        if block_rule_txs:
+            rule_txs_by_block[block_hash] = block_rule_txs
 
-    # Anchor verification against the canonical path.
+    # Anchor verification against the canonical path. Integrity check
+    # only (unkeyed, node-local): detects altered/partially-corrupt
+    # records, not a DB-write adversary who recomputes the index.
     anchor_root = GENESIS_ROOT
     anchor_records: List[Dict[str, Any]] = []
+    missing_anchor_blocks: List[str] = []
     canonical_hashes = [b.get("block_hash") for b in blocks]
     try:
         conn = _conn(read_only=True)
         try:
             have = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_anchor_v1'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_anchor_v2'"
             ).fetchone()
+            anchored = {}
             if have:
                 for block_hash in canonical_hashes:
                     brow = conn.execute(
-                        "SELECT * FROM rule_anchor_blocks_v1 WHERE block_hash=?",
+                        "SELECT * FROM rule_anchor_blocks_v2 WHERE block_hash=?",
                         (block_hash,),
                     ).fetchone()
                     if brow is None:
                         continue
-                    if brow["prev_root"] != anchor_root and anchor_records:
-                        return {"status": "anchor_mismatch",
-                                "detail": "anchor chain break"}
                     rows = conn.execute(
-                        "SELECT * FROM rule_anchor_v1 WHERE block_hash=?",
+                        "SELECT * FROM rule_anchor_v2 WHERE block_hash=?",
                         (block_hash,),
                     ).fetchall()
                     digests = []
@@ -364,12 +395,23 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                                     "tx_hash": rec["tx_hash"]}
                         digests.append(rec["record_digest"])
                         anchor_records.append(rec)
-                    expected = _h(brow["prev_root"], block_hash, *sorted(digests))
+                    expected = _h(brow["parent_hash"], block_hash,
+                                  *sorted(digests))
                     if expected != brow["anchor_root"]:
                         return {"status": "anchor_mismatch",
                                 "detail": "anchor root mismatch",
                                 "block_hash": block_hash}
+                    anchored[block_hash] = {r["tx_hash"] for r in rows}
                     anchor_root = brow["anchor_root"]
+            # Completeness: every canonical block containing rule txs
+            # must have an anchor row covering each of those txs.
+            # Capture is best-effort, so a failed write, a crash after
+            # persist, a pre-feature block, or reorg-path ingest leaves
+            # a gap -- labelled anchor_incomplete, never complete.
+            for block_hash, tx_hashes in rule_txs_by_block.items():
+                covered = anchored.get(block_hash, set())
+                if not set(tx_hashes).issubset(covered):
+                    missing_anchor_blocks.append(block_hash)
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -382,20 +424,42 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
         key = (s["account"], s["sequence"], s["unit_id"])
         groups[key] = groups.get(key, 0) + 1
 
+    # Per-unit outcome summary from the anchor: presence alone does
+    # not entail effect for a unit whose only occurrences were
+    # rejected.
+    outcomes_by_unit: Dict[str, Dict[str, int]] = {}
+    for sub in submissions:
+        summary = outcomes_by_unit.setdefault(
+            sub["unit_id"], {"accepted": 0, "rejected": 0, "unknown": 0})
+        rec = by_tx.get(sub["tx_hash"])
+        if rec is None:
+            summary["unknown"] += 1
+        elif rec["outcome"] == "accepted":
+            summary["accepted"] += 1
+        else:
+            summary["rejected"] += 1
+
     unit_list = []
     for uid in sorted(units):
         e = units[uid]
-        # Displacement is candidate-only: a later distinct unit assigning
-        # a shared output stream may partially displace this one, but
+        summary = outcomes_by_unit.get(
+            uid, {"accepted": 0, "rejected": 0, "unknown": 0})
+        # Displacement is candidate-only: a later distinct unit sharing
+        # an output-stream token may partially displace this one, but
         # derivation alone cannot prove replacement (the units may be
         # jointly satisfiable, or the later one may itself be rejected
-        # by the engine). So the earlier unit stays present, its effect
+        # by the engine -- a rejected-only later unit is not even a
+        # candidate). So the earlier unit stays present, its effect
         # drops to present_effect_unknown, and the candidate is named.
         # There is no inactive/replaced label without a witness.
         candidates = []
         for other_id, other in units.items():
             if other_id == uid or other["last_pos"] <= e["last_pos"]:
                 continue
+            other_summary = outcomes_by_unit.get(other_id, {})
+            if other_summary.get("accepted", 0) == 0 \
+                    and other_summary.get("unknown", 0) == 0:
+                continue  # rejected-only: cannot displace anything
             shared = [o for o in e["outputs"] if o in other["outputs"]]
             if shared:
                 candidates.append({
@@ -404,6 +468,7 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
                     "status": "candidate_only_unproven",
                 })
         candidates.sort(key=lambda c: c["candidate_unit_id"])
+        entailed = summary["accepted"] > 0 and not candidates
         unit_list.append({
             "unit_id": uid,
             "rule_text": e["rule_text"],
@@ -411,13 +476,16 @@ def _derive(deadline_ms: int) -> Dict[str, Any]:
             "occurrences": e["occurrences"],
             "first_block": e["first_block"],
             "outputs": e["outputs"],
-            "effect": ("present_effect_unknown" if candidates
-                       else "present_entailed"),
+            "effect": ("present_entailed" if entailed
+                       else "present_effect_unknown"),
+            "outcome_summary": summary,
             "displacement_candidates": candidates,
         })
 
     return {
-        "status": "complete",
+        "status": ("anchor_incomplete" if missing_anchor_blocks
+                   else "complete"),
+        "missing_anchor_blocks": missing_anchor_blocks,
         "head_hash": head.get("block_hash") if head else None,
         "head_number": (head.get("header", {}).get("block_number")
                         if head and isinstance(head.get("header"), dict)
@@ -449,7 +517,7 @@ def get_active_rules(account: Optional[str] = None,
             if record.get("status") == "complete":
                 _cache["head"] = head_hash
                 _cache["record"] = record
-    if record.get("status") != "complete":
+    if record.get("status") not in ("complete", "anchor_incomplete"):
         return {k: v for k, v in record.items() if not k.startswith("_")}
     out = {k: v for k, v in record.items() if not k.startswith("_")}
     if account:
@@ -476,12 +544,12 @@ def rule_outcome(tx_hash: str) -> Optional[Dict[str, Any]]:
         conn = _conn(read_only=True)
         try:
             have = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_anchor_v1'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_anchor_v2'"
             ).fetchone()
             if not have:
                 return None
             rows = conn.execute(
-                "SELECT * FROM rule_anchor_v1 WHERE tx_hash=?", (tx_hash,)
+                "SELECT * FROM rule_anchor_v2 WHERE tx_hash=?", (tx_hash,)
             ).fetchall()
             row = next((r for r in rows if r["block_hash"] in canonical), None)
             if row is None:
