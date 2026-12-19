@@ -98,6 +98,34 @@ def test_derive_presence_and_coverage(node_db):
     assert len(rec_a["anchor_records"]) == 4
 
 
+def test_record_block_imported_index_keyed_outcomes(node_db):
+    """Imported block: body carries no tx_id, engine keys outcomes by
+    index (tx_receipt_key). The anchor must still record accepted --
+    a tx_id/tx_hash-only lookup anchors every imported rule tx
+    rejected, so miner and importer views diverge at the same head."""
+    import types
+
+    rule = "always o12[t] = i1[t]."
+    tx = _tx("acct-import", 0, rule)
+    assert "tx_id" not in tx
+    block_hash = "b" * 64
+    blk = types.SimpleNamespace(
+        block_hash=block_hash,
+        header=types.SimpleNamespace(
+            block_number=1, previous_hash="0" * 64),
+        transactions=[tx],
+    )
+    apply_result = types.SimpleNamespace(
+        outcomes=[types.SimpleNamespace(
+            tx_id="0", status="applied", reason=None)],
+        accepted_tx_ids=["0"],
+    )
+    active_rules.record_block(blk, apply_result)
+    outcome = active_rules.rule_outcome(block_module.compute_tx_hash(tx))
+    assert outcome["outcome"] == "accepted", outcome
+    assert outcome["block_hash"] == block_hash
+
+
 def test_read_path_writes_zero_bytes(node_db):
     _seed_chain(node_db)
     before = hashlib.sha256(open(node_db, "rb").read()).hexdigest()
