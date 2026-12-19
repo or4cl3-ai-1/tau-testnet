@@ -112,20 +112,25 @@ config.MINER_PUBKEY = bls.SkToPk(1).hex()
 TauConsensusEngine.query_eligibility = lambda *a, **k: True
 TauConsensusEngine.verify_block_header = lambda *a, **k: True
 
-# Boot exactly like the node_state fixture + authority owner, every
-# invocation: this is a fresh node process over a persisted DB.
+# Boot like a real node process over a persisted DB, every
+# invocation: load_genesis provisions genesis on a fresh DB and
+# restores balances/sequences/rules/lifecycle from the canonical
+# snapshot on an existing one, and it records the genesis
+# validators/quorum/eligibility/beneficiary that replay re-seeds
+# from. Do NOT replace the lifecycle manager with an empty one
+# after load: the rule-offer book and shared-rule counters it
+# carries are bound into consensus_meta_hash, so a block mined
+# from a wiped lifecycle commits a state hash that a genesis
+# replay (which rebuilds that book from the earlier blocks)
+# can never reproduce -- the reorg rebuild then aborts on the
+# state-hash invariant and the head never moves (CI 50521860839:
+# imported [False, True], reorg False).
 chain_state._balances = {}
 chain_state._sequence_numbers = {}
 chain_state._application_rules_state = ""
 chain_state._lifecycle_manager = ConsensusLifecycleManager()
 chain_state.load_genesis("data/genesis.json")
-chain_state._lifecycle_manager = ConsensusLifecycleManager()
 chain_state._genesis_accounts_state = dict(chain_state._genesis_accounts_state)
-empty = chain_state._lifecycle_manager
-chain_state._genesis_active_validators = list(empty.active_validators)
-chain_state._genesis_vote_quorum = empty.quorum_policy
-chain_state._genesis_eligibility_mode = empty.eligibility_mode
-chain_state._genesis_fee_beneficiary = empty.fee_beneficiary
 
 SK = bls.KeyGen(b"slice_sender".ljust(32, b"_"))
 PK = bls.SkToPk(SK).hex()
@@ -216,7 +221,14 @@ def _run_node(tmp_path, name, *args):
     lines = [l for l in proc.stdout.splitlines()
              if l.startswith("SLICE_RESULT ")]
     assert lines, (proc.returncode, proc.stdout[-4000:], proc.stderr[-4000:])
-    return json.loads(lines[-1][len("SLICE_RESULT "):])
+    result = json.loads(lines[-1][len("SLICE_RESULT "):])
+    # Surface the child's own verdict lines: a bare "reorg: False"
+    # in CI output hides the rebuild abort reason the child logged.
+    result["_log"] = [l for l in (proc.stdout + proc.stderr).splitlines()
+                      if any(k in l for k in
+                             ("ABORTED", "mismatch", "REFUSED", "ERROR",
+                              "could not", "failed"))][-20:]
+    return result
 
 
 def _rules(view_json):
