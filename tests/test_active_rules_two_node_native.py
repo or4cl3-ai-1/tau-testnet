@@ -131,6 +131,26 @@ chain_state._application_rules_state = ""
 chain_state._lifecycle_manager = ConsensusLifecycleManager()
 chain_state.load_genesis("data/genesis.json")
 chain_state._genesis_accounts_state = dict(chain_state._genesis_accounts_state)
+# The one genesis value this slice must replace: the validator set.
+# data/genesis.json pins a validator whose key the slice does not
+# hold, and createblock's PoA gate refuses to propose for a miner
+# outside active_validators -- silently, as {"message": ...} with
+# no "error" key, so the mine "succeeds" and no block exists
+# (CI 50523555868: a1 view empty). Make the slice miner the sole
+# validator in BOTH places that feed consensus_meta_hash: the live
+# lifecycle (mining/import parent snapshot) and the genesis seed a
+# from-genesis replay re-seeds from (rebuild_state_from_blocks).
+# Setting only the live set would commit block hashes replay
+# cannot reproduce -- the same abort the wiped lifecycle caused;
+# setting both, every boot, is idempotent across restart (the
+# persisted set after block 1 is already {miner}) and replay
+# reproduces the mined hashes exactly. Everything else the
+# restored lifecycle carries (rule-offer book, shared-rule
+# counters, quorum) stays untouched.
+chain_state._lifecycle_manager.active_validators = {
+    config.MINER_PUBKEY.lower()}
+chain_state._lifecycle_manager.recompute_approval_threshold()
+chain_state._genesis_active_validators = [config.MINER_PUBKEY.lower()]
 
 SK = bls.KeyGen(b"slice_sender".ljust(32, b"_"))
 PK = bls.SkToPk(SK).hex()
@@ -174,7 +194,10 @@ def mine(rule, seq):
     ans = sendtx.queue_transaction(json.dumps(tx), propagate=False)
     assert ans.get("ok"), ans
     out = createblock.create_block_from_mempool()
-    assert "error" not in out, out
+    # A refusal to propose (PoA gate, eligibility) returns
+    # {"message": ...} with no "error" key; require an actual
+    # block so a silent no-propose cannot pass as a mine again.
+    assert "error" not in out and out.get("block_hash"), out
     return out
 
 def import_blocks(path):

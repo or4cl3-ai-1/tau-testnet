@@ -69,6 +69,7 @@ Issues = "https://github.com/IDNI/tau-testnet/issues"
 py-modules = [
     "active_rules",
     "active_rules_implication",
+    "active_rules_projection",
     "active_rules_witness",
     "api_response",
     "block",
