@@ -1,0 +1,219 @@
+"""Bounty 02 two-node mined vertical slice (real Tau engine).
+
+Two independent node processes (separate DBs, separate boots) mine
+rule transactions through the real sendtx -> mempool -> createblock
+path, sync by importing the peer's canonical blocks through
+chain_state.process_new_block, fork, reorg to the heavier branch,
+and restart/rebuild. At every step the getactiverules view served
+by both nodes must be byte-identical canonical JSON, the orphaned
+fork rule must vanish after reorg, and the restarted node's view
+must equal its pre-restart view.
+
+Honest limits: block exchange is by exported block JSON between
+processes (no live gossip), header/eligibility verdicts are patched
+(the subject is the active-rules view, not proposer proofs), and
+effect labels stay three-valued -- no proven_effective is claimed
+by this slice.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _native_available():
+    try:
+        import tau_native
+        tau_native.load_tau_module()
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _native_available(), reason="native tau module not built")
+
+RULE_X = "always ( o12[t]:bv[24] = i1[t]:bv[24] )."
+RULE_Y = "always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+RULE_Z = "always ( o14[t]:bv[24] = i1[t]:bv[24] )."
+
+_CHILD = r'''
+import hashlib, json, os, sys, threading, time
+os.environ["TAU_ENV"] = "test"
+os.environ["TAU_FORCE_TEST"] = "0"
+REPO = os.environ["SLICE_REPO"]
+sys.path.insert(0, REPO)
+os.chdir(REPO)
+
+import config
+config.set_database_path(os.environ["SLICE_DB"])
+config.MINER_PRIVKEY = "0" * 63 + "1"
+import db
+db._db_conn = None
+db.init_db()
+
+import active_rules, chain_state
+import tau_authority as auth
+import tau_commit as tc
+from block import Block
+from commands import createblock, sendtx
+from commands.sendtx import _get_signing_message_bytes
+from consensus.engine import TauConsensusEngine
+from consensus.governance import ConsensusLifecycleManager
+from py_ecc.bls import G2Basic as bls
+
+TauConsensusEngine.query_eligibility = lambda *a, **k: True
+TauConsensusEngine.verify_block_header = lambda *a, **k: True
+
+# Boot exactly like the node_state fixture + authority owner, every
+# invocation: this is a fresh node process over a persisted DB.
+chain_state._balances = {}
+chain_state._sequence_numbers = {}
+chain_state._application_rules_state = ""
+chain_state._lifecycle_manager = ConsensusLifecycleManager()
+chain_state.load_genesis("data/genesis.json")
+chain_state._lifecycle_manager = ConsensusLifecycleManager()
+chain_state._genesis_accounts_state = dict(chain_state._genesis_accounts_state)
+empty = chain_state._lifecycle_manager
+chain_state._genesis_active_validators = list(empty.active_validators)
+chain_state._genesis_vote_quorum = empty.quorum_policy
+chain_state._genesis_eligibility_mode = empty.eligibility_mode
+chain_state._genesis_fee_beneficiary = empty.fee_beneficiary
+
+SK = bls.KeyGen(b"slice_sender".ljust(32, b"_"))
+PK = bls.SkToPk(SK).hex()
+chain_state._balances.setdefault(PK, 1_000_000)
+chain_state._genesis_accounts_state.setdefault(PK, 1_000_000)
+chain_state._sequence_numbers.setdefault(PK, 0)
+
+baseline = "always ( " + open("genesis.tau").read().strip() + " )."
+owner = auth.AuthoritativeTauOwner(
+    ready=threading.Event(), program_baseline=baseline)
+auth.reset(owner)
+tc.registry().discard()
+env = dict(os.environ)
+env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+owner.initialize(cwd=REPO, env=env, rebuild=auth.REBUILD_MISSING)
+# Restart rebuild must restore balances/sequences from stored blocks;
+# re-assert genesis sender only if the chain is still empty.
+head = db.get_canonical_head()
+if not head or head["header"]["block_number"] == 0:
+    chain_state._balances[PK] = 1_000_000
+    chain_state._sequence_numbers.setdefault(PK, 0)
+
+def view_bytes():
+    active_rules.reset_cache()
+    rec = active_rules.get_active_rules()
+    return json.dumps(rec, sort_keys=True, separators=(",", ":"))
+
+def export_blocks(path):
+    blocks = db.get_canonical_blocks_at_or_after_height(1)
+    with open(path, "w") as f:
+        json.dump(blocks, f)
+
+def mine(rule, seq):
+    tx = {"tx_type": "user_tx", "sender_pubkey": PK,
+          "sequence_number": seq,
+          "expiration_time": int(time.time()) + 3600,
+          "expire_at_height": 5000, "fee_limit": "100000",
+          "operations": {"0": rule}}
+    tx["signature"] = bls.Sign(SK, hashlib.sha256(
+        _get_signing_message_bytes(tx)).digest()).hex()
+    ans = sendtx.queue_transaction(json.dumps(tx), propagate=False)
+    assert ans.get("ok"), ans
+    out = createblock.create_block_from_mempool()
+    assert "error" not in out, out
+    return out
+
+def import_blocks(path):
+    results = []
+    for payload in json.load(open(path)):
+        blk = Block.from_dict(payload)
+        results.append(bool(chain_state.process_new_block(blk)))
+    return results
+
+cmd = sys.argv[1]
+result = {"cmd": cmd}
+if cmd == "mine":
+    result["mine"] = mine(sys.argv[2], int(sys.argv[3]))
+    export_blocks(sys.argv[4])
+elif cmd == "import":
+    result["imported"] = import_blocks(sys.argv[2])
+elif cmd == "reorg":
+    result["imported"] = import_blocks(sys.argv[2])
+    head_hash = sys.argv[3]
+    if db.get_canonical_head()["block_hash"] != head_hash:
+        result["reorg"] = chain_state.reorg_to(head_hash)
+elif cmd == "view":
+    pass
+else:
+    raise SystemExit(f"unknown cmd {cmd}")
+result["head"] = db.get_canonical_head()["block_hash"]
+result["height"] = db.get_canonical_head()["header"]["block_number"]
+result["view"] = view_bytes()
+print("SLICE_RESULT " + json.dumps(result))
+sys.stdout.flush()
+os._exit(0)  # native teardown can segfault; result already flushed
+'''
+
+
+def _run_node(tmp_path, name, *args):
+    env = dict(os.environ)
+    env["SLICE_REPO"] = str(REPO)
+    env["SLICE_DB"] = str(tmp_path / f"{name}.sqlite")
+    env["PYTHONPATH"] = str(REPO) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD, *args],
+        capture_output=True, text=True, env=env, cwd=str(REPO),
+        timeout=600)
+    lines = [l for l in proc.stdout.splitlines()
+             if l.startswith("SLICE_RESULT ")]
+    assert lines, (proc.returncode, proc.stdout[-4000:], proc.stderr[-4000:])
+    return json.loads(lines[-1][len("SLICE_RESULT "):])
+
+
+def _rules(view_json):
+    rec = json.loads(view_json)
+    assert rec["status"] == "complete", rec
+    assert "inactive" not in view_json
+    return {u["rule_text"] for u in rec["units"]}
+
+
+def test_two_node_mined_sync_fork_reorg_restart(tmp_path):
+    a_blocks = str(tmp_path / "a_blocks.json")
+    b_blocks = str(tmp_path / "b_blocks.json")
+
+    # Node A mines rule X; node B syncs it. Views byte-identical.
+    a1 = _run_node(tmp_path, "a", "mine", RULE_X, "0", a_blocks)
+    assert _rules(a1["view"]) == {RULE_X}
+    b1 = _run_node(tmp_path, "b", "import", a_blocks)
+    assert b1["head"] == a1["head"] and b1["view"] == a1["view"]
+
+    # Fork: B mines competing rule Y at the same height/sequence.
+    b_fork = _run_node(tmp_path, "b", "mine", RULE_Y, "1", b_blocks)
+    assert _rules(b_fork["view"]) == {RULE_X, RULE_Y}
+    assert b_fork["head"] != a1["head"]
+
+    # A extends its branch with rule Z; B reorgs to A's head.
+    a2 = _run_node(tmp_path, "a", "mine", RULE_Z, "1", a_blocks)
+    assert _rules(a2["view"]) == {RULE_X, RULE_Z}
+
+    # B imports A's branch and reorgs: orphan Y vanishes, view == A.
+    b2 = _run_node(tmp_path, "b", "reorg", a_blocks, a2["head"])
+    assert b2["head"] == a2["head"], b2
+    assert _rules(b2["view"]) == {RULE_X, RULE_Z}
+    assert RULE_Y not in b2["view"]
+    assert b2["view"] == a2["view"]
+
+    # Restart B (fresh process, rebuild from stored blocks): identical.
+    b3 = _run_node(tmp_path, "b", "view")
+    assert b3["head"] == a2["head"] and b3["view"] == a2["view"]
+
+    # Restart A likewise.
+    a3 = _run_node(tmp_path, "a", "view")
+    assert a3["view"] == a2["view"]
