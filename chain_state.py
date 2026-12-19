@@ -1666,6 +1666,22 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
             if _enabled:
                 _sync_inprocess_consensus(_prepared)
 
+            # Bounty 02: anchor rule-tx outcomes on replay too, so a
+            # block that arrived via the fork/reorg ingest path (which
+            # has no apply-time hook) anchors exactly as it did on the
+            # mining node; canonicality is resolved at query time, so
+            # anchoring a fork block a later abort rolls back is safe.
+            # Genesis is skipped: it is never anchored on the live
+            # path, and an empty genesis anchor row would fold into
+            # the served anchor_root on this node only.
+            if block_number != 0:
+                try:
+                    import active_rules as _active_rules
+                    _active_rules.record_block(block, apply_result)
+                except Exception:
+                    logger.exception(
+                        "active_rules anchor capture failed on replay")
+
             total_transactions_processed += len(apply_result.accepted_tx_ids)
             
             # Log results

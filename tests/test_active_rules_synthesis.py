@@ -108,7 +108,17 @@ def test_record_block_imported_index_keyed_outcomes(node_db):
     rule = "always o12[t] = i1[t]."
     tx = _tx("acct-import", 0, rule)
     assert "tx_id" not in tx
-    block_hash = "b" * 64
+    # rule_outcome resolves canonicality at query time, so the block
+    # must actually be the canonical head in the DB.
+    conn = sqlite3.connect(node_db)
+    with conn:
+        block_hash, _ids = _insert_block(conn, 1, "0" * 64, [tx])
+        conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value)"
+            " VALUES ('canonical_head_hash', ?)",
+            (block_hash,),
+        )
+    conn.close()
     blk = types.SimpleNamespace(
         block_hash=block_hash,
         header=types.SimpleNamespace(

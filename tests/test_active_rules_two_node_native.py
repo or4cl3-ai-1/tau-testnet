@@ -102,6 +102,13 @@ from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from py_ecc.bls import G2Basic as bls
 
+# The proposer pubkey in the header must match MINER_PRIVKEY (=1):
+# createblock signs with the privkey, and ingest_block (the fork/reorg
+# path) verifies the consensus proof against the header pubkey. The
+# fast path never checked it, so sync passed while reorg import was
+# refused as an unverifiable proof.
+config.MINER_PUBKEY = bls.SkToPk(1).hex()
+
 TauConsensusEngine.query_eligibility = lambda *a, **k: True
 TauConsensusEngine.verify_block_header = lambda *a, **k: True
 
