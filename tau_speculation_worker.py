@@ -275,6 +275,17 @@ class _Session:
             **self.observe(),
         }
 
+    def spec_text(self) -> dict:
+        """The engine's own current spec, verbatim. Read-only: no step,
+        no revision. This is the one gating call for the active-rules
+        running-spec projection; a binding without current_spec()
+        answers labelled unavailable, never stored text."""
+        if self.itp is None or not hasattr(self.itp, "current_spec"):
+            return {"ok": False, "phase": "spec_text",
+                    "error": "pinned bindings expose no current_spec()"}
+        return {"ok": True, "text": self.itp.current_spec(),
+                **self.observe()}
+
     def step(self, assignments: dict) -> dict:
         named, asked, cap, reps = self._one_step(assignments or {})
         return {"ok": named is not None, "outputs": named, "asked": asked,
@@ -406,6 +417,11 @@ def _serve(session, reader, write, *, children=None, channels=()) -> int:
                     body = {"ok": False, "phase": "session", "error": "session unusable"}
                 else:
                     body = session.step(req.get("inputs") or {})
+            elif op == "spec_text":
+                if not session.healthy or session.itp is None:
+                    body = {"ok": False, "phase": "session", "error": "session unusable"}
+                else:
+                    body = session.spec_text()
             elif op == "state":
                 body = {"ok": True, **session.observe()}
             elif op == "fork":

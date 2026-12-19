@@ -79,6 +79,10 @@ _EXPENSIVE_COMMANDS = frozenset({
     "gettaustate",
     "getgovernance",
     "history",
+    # getactiverules derives over the whole canonical chain;
+    # checkruleeffect additionally asks bounded engine questions.
+    "getactiverules",
+    "checkruleeffect",
 })
 
 # Global cap on heavy RPC currently inside handler.execute(). Per-connection

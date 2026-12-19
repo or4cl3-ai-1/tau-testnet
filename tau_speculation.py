@@ -213,6 +213,10 @@ class SpeculationSession:
     def state(self, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "state"}, timeout=timeout)
 
+    def spec_text(self, *, timeout=_SESSION_DEFAULT) -> dict:
+        """The worker engine's current spec text, verbatim (read-only)."""
+        return self._request({"op": "spec_text"}, timeout=timeout)
+
     def fork(self, *, timeout=_SESSION_DEFAULT) -> "ForkedSpeculationSession":
         """A copy of this worker at its current state, as a session of its own.
 

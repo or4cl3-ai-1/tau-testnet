@@ -137,6 +137,14 @@ class EvaluatorSession:
     def last_receipt(self):
         raise NotImplementedError
 
+    def spec_text(self) -> dict:
+        """The engine's current spec text, or labelled unavailable.
+
+        Only a worker session may answer: reads must not borrow or
+        step the live in-process evaluator."""
+        return {"ok": False, "phase": "spec_text",
+                "error": "spec_text() is a worker-session call"}
+
 
 class InProcessSession(EvaluatorSession):
     """The live interpreter, driven exactly as the engine drove it before.
@@ -571,6 +579,12 @@ class WorkerSession(EvaluatorSession):
             or normalized.get("outcome") in _ACCEPTED
         )
         return normalized
+
+    def spec_text(self) -> dict:
+        """Forward the gating spec_text() call to this worker. The
+        text is the engine's, verbatim; representation is this
+        session's plan, named by the caller, never normalized here."""
+        return self._spec.spec_text(timeout=self.request_budget)
 
 
 def replay_entries(session, entries, *, respawn, expected=None,
