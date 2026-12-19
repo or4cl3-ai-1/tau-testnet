@@ -19,14 +19,29 @@ CAP50 = ("always ( (i1[t]:bv[24] > { #x000032 }:bv[24]) ? "
 CAP100 = CAP50.replace("#x000032", "#x000064")
 
 
+SPEC_EQ5 = "always (o31[t]:bv[24] = { 5 }:bv[24])."
+RULE_GT3 = "always (o31[t]:bv[24] > { 3 }:bv[24])."
+
+
 def test_native_displaced_but_implied():
-    # Running spec enforces the tighter cap; the looser rule as sent
-    # still holds on every trace.
+    # Shared-spec domain: running spec pins o31=5, so the displaced
+    # looser rule o31>3 as sent still holds on every trace.
     out = impl.implication_rows(
-        CAP50, [{"rule_id": "cap100", "text": CAP100,
-                 "kept_inside": ["cap50-unit"]}])
+        SPEC_EQ5, [{"rule_id": "gt3", "text": RULE_GT3,
+                    "kept_inside": ["eq5-unit"]}])
     row = out["rows"][0]
     assert row["implied"] is True and row["enforced"] == "yes"
+
+
+def test_native_policy_clause_tighter_does_not_imply_looser():
+    # A policy clause is an equality on both branches: at an amount
+    # between the caps, cap50 demands o5=0 and cap100 demands o5=1.
+    # Neither clause implies the other as a formula; part effect is
+    # the differential witness's job, never implication's.
+    for spec, rule in ((CAP50, CAP100), (CAP100, CAP50)):
+        row = impl.implication_rows(
+            spec, [{"rule_id": "cap", "text": rule}])["rows"][0]
+        assert row["implied"] is False and row["enforced"] == "unknown"
 
 
 def test_native_in_force_but_not_implied():
