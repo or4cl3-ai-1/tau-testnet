@@ -124,5 +124,6 @@ jobs:
           tests/test_commit_promotion_native.py
           tests/test_active_rules_witness_native.py
           tests/test_active_rules_implication_native.py
+          tests/test_active_rules_two_node_native.py
           -p no:asyncio -v
           "
