@@ -219,6 +219,24 @@ def _rules(view_json):
     return {u["rule_text"] for u in rec["units"]}
 
 
+def _assert_views_equal(left_json, right_json, label):
+    """Byte-identical views, with the differing fields named on failure.
+
+    A bare ``assert a == b`` on canonical JSON truncates the diff in
+    CI output exactly where the node-local field hides; name every
+    top-level key whose value differs instead.
+    """
+    if left_json == right_json:
+        return
+    left, right = json.loads(left_json), json.loads(right_json)
+    diff = {k: {"left": left.get(k), "right": right.get(k)}
+            for k in sorted(set(left) | set(right))
+            if left.get(k) != right.get(k)}
+    raise AssertionError(
+        f"{label}: views differ in {sorted(diff)}: "
+        + json.dumps(diff, sort_keys=True, default=str))
+
+
 def test_two_node_mined_sync_fork_reorg_restart(tmp_path):
     a_blocks = str(tmp_path / "a_blocks.json")
     b_blocks = str(tmp_path / "b_blocks.json")
@@ -227,7 +245,8 @@ def test_two_node_mined_sync_fork_reorg_restart(tmp_path):
     a1 = _run_node(tmp_path, "a", "mine", RULE_X, "0", a_blocks)
     assert _rules(a1["view"]) == {RULE_X}
     b1 = _run_node(tmp_path, "b", "import", a_blocks)
-    assert b1["head"] == a1["head"] and b1["view"] == a1["view"]
+    assert b1["head"] == a1["head"], (b1["head"], a1["head"])
+    _assert_views_equal(b1["view"], a1["view"], "sync")
 
     # Fork: B mines competing rule Y at the same height/sequence.
     b_fork = _run_node(tmp_path, "b", "mine", RULE_Y, "1", b_blocks)
@@ -243,12 +262,13 @@ def test_two_node_mined_sync_fork_reorg_restart(tmp_path):
     assert b2["head"] == a2["head"], b2
     assert _rules(b2["view"]) == {RULE_X, RULE_Z}
     assert RULE_Y not in b2["view"]
-    assert b2["view"] == a2["view"]
+    _assert_views_equal(b2["view"], a2["view"], "reorg")
 
     # Restart B (fresh process, rebuild from stored blocks): identical.
     b3 = _run_node(tmp_path, "b", "view")
-    assert b3["head"] == a2["head"] and b3["view"] == a2["view"]
+    assert b3["head"] == a2["head"], (b3["head"], a2["head"])
+    _assert_views_equal(b3["view"], a2["view"], "restart B")
 
     # Restart A likewise.
     a3 = _run_node(tmp_path, "a", "view")
-    assert a3["view"] == a2["view"]
+    _assert_views_equal(a3["view"], a2["view"], "restart A")

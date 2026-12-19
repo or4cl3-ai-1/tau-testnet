@@ -369,17 +369,26 @@ def record_block(block: Any, apply_result: Any) -> Optional[str]:
             outcomes[getattr(o, "tx_id", None)] = o
         accepted = set(getattr(apply_result, "accepted_tx_ids", []) or [])
         records = []
-        for tx in getattr(block, "transactions", None) or []:
+        for index, tx in enumerate(
+                getattr(block, "transactions", None) or []):
             text = rule_text_of(tx)
             if text is None:
                 continue
             tx_hash = block_module.compute_tx_hash(tx)
-            o = outcomes.get(tx.get("tx_id")) or outcomes.get(tx_hash)
+            # The engine keys outcomes by tx_receipt_key: the tx's
+            # tx_id when it carries one, else its index in the block.
+            # Persisted block bodies carry no tx_id (createblock keeps
+            # the synthetic id out of the body), so an imported block's
+            # outcomes are index-keyed; looking up only tx_id/tx_hash
+            # misses every one and anchors imported rule txs rejected.
+            receipt_key = tx.get("tx_id") or str(index)
+            o = (outcomes.get(receipt_key) or outcomes.get(tx_hash))
             if o is not None:
                 status = getattr(o, "status", "applied")
                 outcome = "accepted" if status == "applied" else "rejected"
                 reason = getattr(o, "reason", None)
-            elif tx.get("tx_id") in accepted or not accepted:
+            elif receipt_key in accepted or tx_hash in accepted \
+                    or not accepted:
                 outcome, reason = "accepted", None
             else:
                 outcome, reason = "rejected", None
