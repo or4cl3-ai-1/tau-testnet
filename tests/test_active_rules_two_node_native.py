@@ -11,9 +11,11 @@ must equal its pre-restart view.
 
 Honest limits: block exchange is by exported block JSON between
 processes (no live gossip), header/eligibility verdicts are patched
-(the subject is the active-rules view, not proposer proofs), and
-effect labels stay three-valued -- no proven_effective is claimed
-by this slice.
+(the subject is the active-rules view, not proposer proofs), the
+in-process direct Tau interface is the same test double the
+node_state fixture installs (the authority worker is the real
+engine), and effect labels stay three-valued -- no
+proven_effective is claimed by this slice.
 """
 import json
 import os
@@ -60,6 +62,39 @@ db.init_db()
 import active_rules, chain_state
 import tau_authority as auth
 import tau_commit as tc
+import tau_manager
+
+# A child node process gets no conftest fixtures, so replicate the
+# fake_engine fixture the in-process native tests boot under:
+# createblock refuses to build a user_tx block until tau_ready is
+# set, and nothing else in this process sets it (the authority
+# worker's readiness is a separate event). Surface mirrors
+# tests/conftest.py FakeEngine exactly.
+class _DirectInterfaceDouble:
+    def communicate(self, rule_text=None, target_output_stream_index=0,
+                    input_stream_values=None, source="unknown",
+                    apply_rules_update=True, node_generated=False):
+        return "1"
+
+    def communicate_multi(self, rule_text=None, input_stream_values=None,
+                          source="unknown", apply_rules_update=True,
+                          node_generated=False):
+        return {1: "1", 6: "1", 7: "1"}
+
+    def update_spec(self, new_spec):
+        pass
+
+    def get_current_spec(self):
+        return "always o0[t] = 1."
+
+    @staticmethod
+    def preprocess_spec_text(spec_text):
+        return (spec_text or "").replace("\n", " ")
+
+tau_manager.tau_direct_interface = _DirectInterfaceDouble()
+tau_manager.tau_test_mode = False
+tau_manager._rules_handler = None
+tau_manager.tau_ready.set()
 from block import Block
 from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
