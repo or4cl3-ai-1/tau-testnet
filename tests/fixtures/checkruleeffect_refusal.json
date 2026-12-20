@@ -1,0 +1,8 @@
+{
+ "status": "ok",
+ "command": "checkruleeffect",
+ "data": {
+  "status": "anchor_mismatch",
+  "detail": "anchor root does not match canonical chain"
+ }
+}

@@ -1,0 +1,254 @@
+{
+ "status": "ok",
+ "command": "checkruleeffect",
+ "data": {
+  "status": "complete",
+  "attribution": "full",
+  "head_number": 42,
+  "head_hash": "abc",
+  "units": [
+   {
+    "unit_id": "u1",
+    "rule_text": "always o26[t] = {7}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_accepted",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": true,
+    "kept_inside": [],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": true,
+    "implied_reason": "",
+    "enforced": "yes"
+   },
+   {
+    "unit_id": "u2",
+    "rule_text": "always o27[t] = {3}:bv[8].",
+    "accounts": [
+     "acctA",
+     "acctB"
+    ],
+    "effect": "present_accepted",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": true,
+    "kept_inside": [],
+    "owners": [
+     "acctA",
+     "acctB"
+    ],
+    "owner": null,
+    "mixed": true,
+    "implied": false,
+    "implied_reason": "",
+    "enforced": "in_part"
+   },
+   {
+    "unit_id": "u3",
+    "rule_text": "always o28[t] = {9}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_effect_unknown",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": false,
+    "kept_inside": [
+     "f8d3fee1220d594efd7ed993a263c505e4688fa5290bcafb481dc94fa9fd8e4c"
+    ],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": false,
+    "implied_reason": "",
+    "enforced": "in_part"
+   },
+   {
+    "unit_id": "u4",
+    "rule_text": "always o30[t] = {1}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_effect_unknown",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": false,
+    "kept_inside": [],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": false,
+    "implied_reason": "",
+    "enforced": "unknown"
+   }
+  ],
+  "running_spec": {
+   "available": true,
+   "text": "always o26[t] = {7}:bv[8] && always o27[t] = {3}:bv[8] && (always (i12 != acctB && o28[t] = {9}:bv[8]) || always (i12 != acctB || o28[t] = {1}:bv[8])) && always ((i12 = acctA) -> o29[t] = {2}:bv[8]).",
+   "sha256": "897a5c9eaa6dfc135b7d5d8038d89aa501e7e67ae86db3ab4c137d59d29e1622",
+   "spec_revision": 7
+  },
+  "current_units": [
+   {
+    "current_unit_id": "5ee28965749769f4685ba55f98671404790e221a367394fa1f235a39d022f47e",
+    "text": "always o26[t] = {7}:bv[8]",
+    "conditional": false,
+    "condition": null,
+    "account_guard": null,
+    "matched_origin_ids": [
+     "u1"
+    ],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false
+   },
+   {
+    "current_unit_id": "588e7e3b4ec5cb89232e18df2a7ade820b817287589f841da009111b62203abc",
+    "text": "always o27[t] = {3}:bv[8]",
+    "conditional": false,
+    "condition": null,
+    "account_guard": null,
+    "matched_origin_ids": [
+     "u2"
+    ],
+    "owners": [
+     "acctA",
+     "acctB"
+    ],
+    "owner": null,
+    "mixed": true
+   },
+   {
+    "current_unit_id": "f8d3fee1220d594efd7ed993a263c505e4688fa5290bcafb481dc94fa9fd8e4c",
+    "text": "(always (i12 != acctB && o28[t] = {9}:bv[8]) || always (i12 != acctB || o28[t] = {1}:bv[8]))",
+    "conditional": true,
+    "condition": null,
+    "account_guard": null,
+    "matched_origin_ids": [],
+    "owners": [],
+    "owner": null,
+    "mixed": false
+   },
+   {
+    "current_unit_id": "2ad727144d78ad3aa6d50e4c6b3bd985db607c8ef37c414e9b3f1e4a05d5dae9",
+    "text": "always ((i12 = acctA) -> o29[t] = {2}:bv[8])",
+    "conditional": true,
+    "condition": "always ((i12 = acctA",
+    "account_guard": "acctA",
+    "matched_origin_ids": [],
+    "owners": [],
+    "owner": null,
+    "mixed": false
+   }
+  ],
+  "unmatched_current_units": [
+   "f8d3fee1220d594efd7ed993a263c505e4688fa5290bcafb481dc94fa9fd8e4c",
+   "2ad727144d78ad3aa6d50e4c6b3bd985db607c8ef37c414e9b3f1e4a05d5dae9"
+  ],
+  "classification_complete": true,
+  "implication": {
+   "status": "complete",
+   "running_spec_sha256": "897a5c9eaa6dfc135b7d5d8038d89aa501e7e67ae86db3ab4c137d59d29e1622",
+   "questions_asked": 4,
+   "scope": "implied is formula implication of the rule as sent; enforced:no is never served from non-implication alone"
+  },
+  "wallet": {
+   "account": "acctA",
+   "as_sender": {
+    "policy_parts": [
+     {
+      "part": 1,
+      "body": "i1 > 50 ? o5 = 0 : o5 = 1"
+     }
+    ],
+    "policy_wording": "1 registered policy part(s); every part must allow a payment for it to proceed.",
+    "rules_sent": [
+     {
+      "unit_id": "u1",
+      "effect": "present_accepted",
+      "exact_text_present": true,
+      "implied": true,
+      "enforced": "yes",
+      "wording": "The engine's running spec implies this rule as sent; it is enforced as written."
+     },
+     {
+      "unit_id": "u2",
+      "effect": "present_accepted",
+      "exact_text_present": true,
+      "implied": false,
+      "enforced": "in_part",
+      "wording": "Part of what this rule asked still holds in the running spec; the whole rule as sent is not implied. Whether the rest still binds is unproven."
+     },
+     {
+      "unit_id": "u3",
+      "effect": "present_effect_unknown",
+      "exact_text_present": false,
+      "implied": false,
+      "enforced": "in_part",
+      "wording": "Part of what this rule asked still holds in the running spec; the whole rule as sent is not implied. Whether the rest still binds is unproven."
+     },
+     {
+      "unit_id": "u4",
+      "effect": "present_effect_unknown",
+      "exact_text_present": false,
+      "implied": false,
+      "enforced": "unknown",
+      "wording": "This rule landed and was accepted; its exact text is not a top-level part of the running spec, and whether it still binds is unproven."
+     }
+    ]
+   },
+   "as_receiver": {
+    "guarded_units": [
+     {
+      "current_unit_id": "2ad727144d78ad3aa6d50e4c6b3bd985db607c8ef37c414e9b3f1e4a05d5dae9",
+      "text": "always ((i12 = acctA) -> o29[t] = {2}:bv[8])",
+      "wording": "A rule in the running spec is guarded on this account; it constrains payments where this account is the sender named in the guard."
+     }
+    ],
+    "wording": "Payments to you are judged by the sender's policy parts, not yours. Rules guarded on your account are listed; a rule's absence here does not prove no rule constrains a payment to you."
+   },
+   "never_said": "No rule here is called inactive or not enforced: that word requires a step-level witness, not absence or non-implication."
+  },
+  "projection_ms": 0.318
+ }
+}

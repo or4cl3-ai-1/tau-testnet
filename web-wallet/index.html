@@ -310,6 +310,24 @@
             </div>
         </section>
 
+        <section id="active-rules-panel" class="disabled mt-3">
+            <h2>Rules on an Account</h2>
+            <p class="hint">What rules this account sent, whether the engine's running spec still
+                implies them, and both sides of a payment: your policy parts judge what you send,
+                the sender's parts judge what you receive. A rule whose effect is unproven reads
+                as unknown here, never as dead.</p>
+            <div class="input-group">
+                <label for="ar-account">Account (blank = loaded wallet):</label>
+                <input type="text" id="ar-account" placeholder="Account public key">
+            </div>
+            <div class="d-flex gap-2">
+                <button id="btn-ar-effect">Check rule effects</button>
+                <button id="btn-ar-presence" class="btn-outline-secondary">Presence only</button>
+            </div>
+            <div id="ar-status" class="hint mt-2"></div>
+            <div id="ar-output" class="mt-2"></div>
+        </section>
+
         <section id="gov-panel" class="disabled mt-3">
             <div class="d-flex justify-content-between align-items-center">
                 <h2>Consensus Governance</h2>
@@ -544,6 +562,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/mode/simple.min.js"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="active-rules.js"></script>
     <script type="module" src="app.js"></script>
 </body>
 

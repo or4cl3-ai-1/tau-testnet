@@ -63,7 +63,8 @@ const panels = {
     addressBook: document.getElementById('address-book-panel'),
     info: document.getElementById('info-panel'),
     tx: document.getElementById('tx-panel'),
-    policy: document.getElementById('policy-panel')
+    policy: document.getElementById('policy-panel'),
+    activeRules: document.getElementById('active-rules-panel')
 };
 
 // Address Book DOM
@@ -87,6 +88,13 @@ const statBalance = document.getElementById('stat-balance');
 const statSequence = document.getElementById('stat-sequence');
 const btnRefresh = document.getElementById('btn-refresh');
 const btnGetState = document.getElementById('btn-get-state');
+
+// Rules-on-an-account panel (rendering in active-rules.js)
+const arAccountInput = document.getElementById('ar-account');
+const btnArEffect = document.getElementById('btn-ar-effect');
+const btnArPresence = document.getElementById('btn-ar-presence');
+const arStatus = document.getElementById('ar-status');
+const arOutput = document.getElementById('ar-output');
 
 const btnSend = document.getElementById('btn-send');
 const txRecipient = document.getElementById('tx-recipient');
@@ -258,6 +266,8 @@ function init() {
 
     btnRefresh.addEventListener('click', refreshInfo);
     if (btnGetState) btnGetState.addEventListener('click', () => sendRpc('gettaustate'));
+    if (btnArEffect) btnArEffect.addEventListener('click', () => requestActiveRules(true));
+    if (btnArPresence) btnArPresence.addEventListener('click', () => requestActiveRules(false));
     btnSend.addEventListener('click', onSendTransaction);
     btnClearLogs.addEventListener('click', () => logsDiv.innerHTML = '');
     if (btnCopyLogs) {
@@ -436,6 +446,31 @@ async function sendRpc(command) {
     // Simple wait/lock mechanism could be added here if we wanted request/response matching
 }
 
+function requestActiveRules(implication) {
+    if (!isConnected) {
+        log("Not connected.", "error");
+        return;
+    }
+    const account = (arAccountInput && arAccountInput.value.trim()) ||
+        (currentKeyPair ? bytesToHex(currentKeyPair.pub) : '');
+    const command = window.TauActiveRules &&
+        window.TauActiveRules.commandFor(account, implication);
+    if (!command) {
+        if (arStatus) {
+            arStatus.textContent =
+                'Enter an account public key, or load a wallet first.';
+        }
+        return;
+    }
+    if (arStatus) {
+        arStatus.textContent = implication
+            ? 'Asking the node which rules bind this account ' +
+              '(bounded engine questions; this can take seconds)…'
+            : 'Asking the node which rules this account sent…';
+    }
+    sendRpc(command);
+}
+
 function handleServerResponse(msg) {
     // All blockchain command responses use the standard JSON envelope:
     //   {"status":"ok","command":"<name>","data":{...}}
@@ -518,6 +553,23 @@ function handleServerResponse(msg) {
         case 'getapprovalrequests':
             if (ok) renderPolicyRequests(data);
             else log(`getapprovalrequests: ${errMsg}`, 'error');
+            break;
+
+        case 'getactiverules':
+        case 'checkruleeffect':
+            if (arStatus) arStatus.textContent = '';
+            if (ok && window.TauActiveRules && arOutput) {
+                arOutput.innerHTML =
+                    window.TauActiveRules.renderActiveRules(data);
+            } else {
+                log(`${env.command}: ${errMsg}`, 'error');
+                if (arOutput) {
+                    arOutput.innerHTML = '<div class="ar-refusal">' +
+                        '<strong>No rule view served.</strong> ' +
+                        'That says nothing about which rules bind ' +
+                        'this account.</div>';
+                }
+            }
             break;
 
         case 'sendtx':

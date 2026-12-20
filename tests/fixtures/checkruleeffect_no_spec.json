@@ -1,0 +1,186 @@
+{
+ "status": "ok",
+ "command": "checkruleeffect",
+ "data": {
+  "status": "complete",
+  "attribution": "full",
+  "head_number": 42,
+  "head_hash": "abc",
+  "units": [
+   {
+    "unit_id": "u1",
+    "rule_text": "always o26[t] = {7}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_accepted",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": null,
+    "kept_inside": [],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": null,
+    "implied_reason": "spec_text_unavailable: no running spec to ask against",
+    "enforced": "unknown"
+   },
+   {
+    "unit_id": "u2",
+    "rule_text": "always o27[t] = {3}:bv[8].",
+    "accounts": [
+     "acctA",
+     "acctB"
+    ],
+    "effect": "present_accepted",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": null,
+    "kept_inside": [],
+    "owners": [
+     "acctA",
+     "acctB"
+    ],
+    "owner": null,
+    "mixed": true,
+    "implied": null,
+    "implied_reason": "spec_text_unavailable: no running spec to ask against",
+    "enforced": "unknown"
+   },
+   {
+    "unit_id": "u3",
+    "rule_text": "always o28[t] = {9}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_effect_unknown",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": null,
+    "kept_inside": [],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": null,
+    "implied_reason": "spec_text_unavailable: no running spec to ask against",
+    "enforced": "unknown"
+   },
+   {
+    "unit_id": "u4",
+    "rule_text": "always o30[t] = {1}:bv[8].",
+    "accounts": [
+     "acctA"
+    ],
+    "effect": "present_effect_unknown",
+    "occurrences": 1,
+    "outputs": [],
+    "outcome_summary": {
+     "accepted": 1,
+     "rejected": 0,
+     "unknown": 0
+    },
+    "displacement_candidates": [],
+    "candidates_exhaustive": false,
+    "exact_text_present": null,
+    "kept_inside": [],
+    "owners": [
+     "acctA"
+    ],
+    "owner": "acctA",
+    "mixed": false,
+    "implied": null,
+    "implied_reason": "spec_text_unavailable: no running spec to ask against",
+    "enforced": "unknown"
+   }
+  ],
+  "running_spec": {
+   "available": false,
+   "state": "spec_text_unavailable",
+   "detail": "authoritative worker not serving"
+  },
+  "current_units": [],
+  "unmatched_current_units": [],
+  "classification_complete": false,
+  "implication": {
+   "status": "unavailable",
+   "questions_asked": 0
+  },
+  "wallet": {
+   "account": "acctA",
+   "as_sender": {
+    "policy_parts": [
+     {
+      "part": 1,
+      "body": "i1 > 50 ? o5 = 0 : o5 = 1"
+     }
+    ],
+    "policy_wording": "1 registered policy part(s); every part must allow a payment for it to proceed.",
+    "rules_sent": [
+     {
+      "unit_id": "u1",
+      "effect": "present_accepted",
+      "exact_text_present": null,
+      "implied": null,
+      "enforced": "unknown",
+      "wording": "This rule landed and was accepted; the running spec could not be read, so its present scope is unknown -- not absent."
+     },
+     {
+      "unit_id": "u2",
+      "effect": "present_accepted",
+      "exact_text_present": null,
+      "implied": null,
+      "enforced": "unknown",
+      "wording": "This rule landed and was accepted; the running spec could not be read, so its present scope is unknown -- not absent."
+     },
+     {
+      "unit_id": "u3",
+      "effect": "present_effect_unknown",
+      "exact_text_present": null,
+      "implied": null,
+      "enforced": "unknown",
+      "wording": "This rule landed and was accepted; the running spec could not be read, so its present scope is unknown -- not absent."
+     },
+     {
+      "unit_id": "u4",
+      "effect": "present_effect_unknown",
+      "exact_text_present": null,
+      "implied": null,
+      "enforced": "unknown",
+      "wording": "This rule landed and was accepted; the running spec could not be read, so its present scope is unknown -- not absent."
+     }
+    ]
+   },
+   "as_receiver": {
+    "guarded_units": [],
+    "wording": "Payments to you are judged by the sender's policy parts, not yours. Rules guarded on your account are listed; a rule's absence here does not prove no rule constrains a payment to you."
+   },
+   "never_said": "No rule here is called inactive or not enforced: that word requires a step-level witness, not absence or non-implication."
+  },
+  "projection_ms": 0.029
+ }
+}

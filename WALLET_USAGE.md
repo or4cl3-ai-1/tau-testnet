@@ -314,6 +314,19 @@ found no conjuncts that cannot hold together, and `conflict` lists them. No
 verdict, a lost or timed-out worker or a busy gate gives `unknown`, never
 `clean`. Read the rule text before accepting it.
 
+## Rules on an account (web wallet)
+
+The web wallet's **Rules on an Account** panel reads `checkruleeffect
+<account>` (or `getactiverules <account>` for presence only) from the
+connected node: the rules the account sent, whether the engine's
+running spec still implies each one — enforced as written, enforced
+in part, or effect unknown — and both sides of a payment (your policy
+parts judge what you send; the sender's parts judge what you
+receive). Unknown means unproven, not absent: non-implication of the
+whole rule, an unreadable running spec, or a refused read never
+renders as a rule being dead. The same view is available over RPC
+for any account, not only the loaded wallet.
+
 ## Examples
 
 ### Example 1: User's Transaction with Rule and Transfer
